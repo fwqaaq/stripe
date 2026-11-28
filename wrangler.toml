@@ -1,0 +1,24 @@
+name = "stripe"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "stripe-v2"
+database_id = "f2ef17ee-c904-436a-80a5-3b32e2556f53"
+
+[vars]
+BASE_URL = "https://stripe.fwqaaq.com"
+RESEND_FROM_EMAIL = "noreply@fwqaaq.com"
+RESEND_FROM_NAME = "Billing"
+SUPPORT_EMAIL = "support@fwqaaq.com"
+
+# Set secrets via CLI — never commit them:
+#   wrangler secret put STRIPE_SECRET_KEY      # sk_live_... (shared across all products)
+#   wrangler secret put STRIPE_WEBHOOK_SECRET  # whsec_...
+#   wrangler secret put RESEND_API_KEY         # re_...
+#   wrangler secret put ADMIN_SECRET           # any long random string
+#
+# Per-product and per-plan config is stored in D1 (`products`, `plans`).
+# Manage them via `/admin` UI or `/admin/api/*` endpoints.

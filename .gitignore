@@ -1,0 +1,44 @@
+# dev
+.vercel/
+.wrangler/
+.yarn/
+!.yarn/releases
+.vscode/*
+!.vscode/launch.json
+!.vscode/*.code-snippets
+.idea/workspace.xml
+.idea/usage.statistics.xml
+.idea/shelf
+deno.lock
+dist/
+.tmp-client/
+.codegraph/
+
+# deps
+node_modules/
+
+# env & secrets
+.env
+.env.production
+.dev.vars
+.deploy.env
+.deploy.*.env
+
+# logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# media & misc
+*.mp4
+tmp-demo/
+.DS_Store
+
+# Cherri compiler intermediate artifacts
+*_processed.cherri
+shortcuts/*.plist
+shortcuts/*_unsigned.shortcut

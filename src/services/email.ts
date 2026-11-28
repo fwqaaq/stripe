@@ -1,0 +1,154 @@
+import type { Bindings, CheckoutMode, Product } from '../types.ts'
+import { escapeHtml, renderActivationUrl } from './security.ts'
+
+export type EmailSender = (
+  env: Bindings,
+  message: { from: string; to: string; subject: string; html: string },
+) => Promise<void>
+
+function resolveFromAddress(env: Bindings, product: Product): string {
+  const displayName = (product.from_name?.trim() || product.name || env.RESEND_FROM_NAME || 'Billing')
+    .replace(/[\r\n<>"]/g, ' ')
+    .trim()
+
+  let email = env.RESEND_FROM_EMAIL?.trim()
+  if (!email && env.RESEND_FROM) {
+    const match = env.RESEND_FROM.match(/<([^>]+)>/)
+    email = (match?.[1] ?? env.RESEND_FROM).trim()
+  }
+  email = email || 'noreply@example.com'
+  return `${displayName} <${email}>`
+}
+
+export async function sendLicenseEmail(
+  env: Bindings,
+  options: {
+    to: string
+    key: string
+    product: Product
+    planName: string
+    mode: CheckoutMode
+  },
+  sender: EmailSender = defaultSendEmail,
+): Promise<void> {
+  const { to, key, product, planName, mode } = options
+  const baseUrl = env.BASE_URL.replace(/\/+$/, '')
+  const resendUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}/resend-key`
+  const portalUrl = mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null
+  const activationUrl = renderActivationUrl(product.activation_redirect_template, key)
+
+  await sender(env, {
+    from: resolveFromAddress(env, product),
+    to,
+    subject: `Your ${product.name} License Key`,
+    html: licenseEmailHtml({
+      key,
+      email: to,
+      productName: product.name,
+      planName,
+      resendUrl,
+      portalUrl,
+      activationUrl,
+      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+    }),
+  })
+}
+
+export async function sendDonationEmail(
+  env: Bindings,
+  options: {
+    to: string
+    product: Product
+    planName: string
+  },
+  sender: EmailSender = defaultSendEmail,
+): Promise<void> {
+  const { to, product, planName } = options
+  await sender(env, {
+    from: resolveFromAddress(env, product),
+    to,
+    subject: `Thank you for supporting ${product.name}`,
+    html: donationEmailHtml({
+      email: to,
+      productName: product.name,
+      planName,
+      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+    }),
+  })
+}
+
+export async function defaultSendEmail(
+  env: Bindings,
+  message: { from: string; to: string; subject: string; html: string },
+): Promise<void> {
+  if (!env.RESEND_API_KEY) return
+  await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(message),
+  })
+}
+
+function licenseEmailHtml(params: {
+  key: string
+  email: string
+  productName: string
+  planName: string
+  resendUrl: string
+  portalUrl: string | null
+  activationUrl: string | null
+  supportEmail: string
+}): string {
+  const safeProduct = escapeHtml(params.productName)
+  const safePlan = escapeHtml(params.planName)
+  const safeKey = escapeHtml(params.key)
+  const safeEmail = escapeHtml(params.email)
+  const safeResend = escapeHtml(params.resendUrl)
+  const safeSupport = escapeHtml(params.supportEmail)
+  const activateBtn = params.activationUrl
+    ? `<p style="text-align:center;margin:20px 0"><a href="${escapeHtml(params.activationUrl)}" style="display:inline-block;background:#0969da;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:600">Activate in ${safeProduct}</a></p>`
+    : ''
+  const portalNote = params.portalUrl
+    ? ` &middot; <a href="${escapeHtml(params.portalUrl)}">Manage subscription</a>`
+    : ''
+
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:0 auto">
+  <h2 style="color:#1a7f37">Thank you for your purchase!</h2>
+  <p>Your <strong>${safeProduct}</strong> (${safePlan}) license key is:</p>
+  <div style="background:#f6f8fa;border:1px solid #d0d7de;border-radius:8px;
+              padding:16px;font-family:monospace;font-size:18px;
+              letter-spacing:2px;text-align:center;margin:16px 0">${safeKey}</div>
+  ${activateBtn}
+  <p><strong>How to activate:</strong></p>
+  <ol style="text-align:left;padding-left:20px;font-size:14px;line-height:1.8">
+    <li>Open <strong>${safeProduct}</strong></li>
+    <li>Paste the license key above to unlock your plan</li>
+  </ol>
+  <p style="color:#6e7781;font-size:12px;margin-top:24px">
+    Sent to ${safeEmail}. <a href="${safeResend}">Resend key</a>${portalNote} &middot; <a href="mailto:${safeSupport}">${safeSupport}</a>
+  </p>
+</div>`
+}
+
+function donationEmailHtml(params: {
+  email: string
+  productName: string
+  planName: string
+  supportEmail: string
+}): string {
+  const safeProduct = escapeHtml(params.productName)
+  const safePlan = escapeHtml(params.planName)
+  const safeEmail = escapeHtml(params.email)
+  const safeSupport = escapeHtml(params.supportEmail)
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:0 auto">
+  <h2 style="color:#1a7f37">Thank you for your support!</h2>
+  <p>Your contribution (${safePlan}) to <strong>${safeProduct}</strong> has been received.</p>
+  <p>There is no license key for this donation. Stripe will also send the payment receipt when configured.</p>
+  <p style="color:#6e7781;font-size:12px;margin-top:24px">
+    Sent to ${safeEmail}. Need help? <a href="mailto:${safeSupport}">${safeSupport}</a>
+  </p>
+</div>`
+}
