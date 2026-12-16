@@ -119,15 +119,122 @@ export async function verifyLicenseWithFallback(
 
 ---
 
-## 四、Cloudflare D1 部署与自定义域名Checklist
+## 四、数字商品外部履约模式（以 ShopAnything 为例）
+
+适用于不发放 License Key、由下游业务系统自行发放积分、充值、会员直充或数字资产的 `kind = "digital"` 项目。
+
+### 1. 平台侧初始化（固定价档 + 履约密钥）
+
+```bash
+STRIPE_BASE="https://billing.example.com"
+ADMIN_SECRET="your-admin-secret"
+
+# 1. 创建 digital 项目（配置 Webhook、成功回跳模板与买家发信开关）
+curl -fsS -X POST "$STRIPE_BASE/admin/api/products" \
+  -H "Content-Type: application/json" \
+  -H "X-Admin-Secret: $ADMIN_SECRET" \
+  -d '{
+    "id": "shopanything",
+    "name": "ShopAnything",
+    "kind": "digital",
+    "allowed_origins": "https://shop.example.com",
+    "send_buyer_email": 1,
+    "fulfillment_webhook_url": "https://shop.example.com/api/billing/webhook",
+    "fulfillment_redirect_url": "https://shop.example.com/checkout/success?session_id={{session_id}}&order_id={{order_id}}&item_id={{external_item_id}}"
+  }'
+
+# 2. 生成或轮换项目独立履约密钥（需先配置 FULFILLMENT_MASTER_KEY；明文仅返回一次）
+curl -fsS -X POST "$STRIPE_BASE/admin/api/products/shopanything/fulfillment-secret" \
+  -H "X-Admin-Secret: $ADMIN_SECRET"
+
+# 3. 预建固定价档（下游商品按原价映射到对应固定 planCode）
+curl -fsS -X POST "$STRIPE_BASE/admin/api/products/shopanything/plans" \
+  -H "Content-Type: application/json" \
+  -H "X-Admin-Secret: $ADMIN_SECRET" \
+  -d '{
+    "code": "tier_10",
+    "name": "Standard $10",
+    "mode": "payment",
+    "amount": 10,
+    "currency": "usd"
+  }'
+```
+
+### 2. 下游建单：价档绑定与参数透传
+
+下游服务端在发起结账前，根据自身商品 SKU 与原价映射到固定 `planCode`（不从前端信任价格或 `planCode`），再调用 `POST /v1/checkout-sessions`：
+
+```ts
+const res = await fetch(`${STRIPE_BASE}/v1/checkout-sessions`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    productId: 'shopanything',
+    planCode: resolvedPlanCode, // 由下游服务端根据商品原价查表决定
+    customerEmail: buyerEmail,
+    clientReferenceId: localOrderId,
+    externalItemId: sku.id,
+    externalItemName: sku.title,
+    quantity: itemQuantity,
+    allowPromotionCodes: true,
+    metadata: {
+      biz_order_id: localOrderId,
+      user_id: currentUserId,
+    }, // 禁止包含 product_id / plan_id / plan_code / external_item_id / external_item_name
+    successUrl: `https://shop.example.com/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancelUrl: `https://shop.example.com/items/${sku.id}`,
+  }),
+})
+```
+
+### 3. Push Webhook 验签、防篡改校验与幂等发货
+
+1. **验签与防重放**：从请求头提取 `X-Stripe-V2-Signature: t=<unix_seconds>,v1=<hex>`，校验 `Math.abs(now - t) <= 300`，用项目履约密钥对 `${t}.${rawBody}` 计算 `HMAC-SHA256` 并做常量时间比对。
+2. **严格价档与折前原价校验（防低价档买高价商品）**：
+   - 先用 `order.externalItemId`（或 `order.metadata.biz_order_id`）查出下游待履约商品；
+   - 核对 `order.planCode`（与 `order.items[0].planCode`）**必须等于**该商品绑定的固定价档；
+   - 核对 `order.amountSubtotal`（**折前原价**，而非允许优惠码折后的 `amountTotal`）、`order.currency`、`order.quantity` 不低于预期商品原价总额；
+   - 上述任一不匹配应拒绝自动发货并告警，返回 `422`（平台视为永久失败不无限重试，人工介入核查）。
+3. **幂等与重试语义**：
+   - 使用 `X-Stripe-V2-Event-Id` 与 `order.id` 做数据库唯一约束去重，同一 `order.fulfilled` 重复投递直接返回 `200`；
+   - 下游临时异常（数据库连接抖动等）返回 `500` 或 `429`，平台会在 Stripe `/webhook` 侧返回 `502` 且不落库 `webhook_events`，由 Stripe 自动指数退避重试（也可在 `/admin`「订单与履约」或 `POST /admin/api/fulfillments/:eventId/retry` 手动重推）。
+
+### 4. 成功页 Pull 查单兜底
+
+买家支付后通过 `fulfillment_redirect_url` 跳转回 `https://shop.example.com/checkout/success?session_id=...` 时，若 Webhook 尚未到达，下游后端可主动 Pull 一次（与 Webhook 共用同一套校验与幂等入库函数）：
+
+```ts
+const pullRes = await fetch(
+  `${STRIPE_BASE}/v1/orders/by-session/${encodeURIComponent(sessionId)}`,
+  {
+    headers: {
+      Authorization: `Bearer ${SHOPANYTHING_FULFILLMENT_SECRET}`,
+    },
+  },
+)
+if (pullRes.ok) {
+  const order = await pullRes.json()
+  // 执行与 order.fulfilled 相同的价档/折前价校验与幂等发货逻辑
+}
+```
+
+### 5. 退款与争议处理语义
+
+- **`order.refunded`（全额退款）与 `order.disputed`（拒付争议）**：立即吊销或回滚该 `order.id` 对应的数字权益/积分/权限，并更新本地订单状态。
+- **`order.partially_refunded`（部分退款，如退运费/部分差价）**：仅记录 `order.amountRefunded` 与 `partially_refunded` 状态，**保留买家既有权益**，不得自动回收商品权限。
+
+---
+
+## 五、Cloudflare D1 部署与自定义域名 Checklist
 
 1. **D1 迁移顺序**：
    ```bash
    npx wrangler d1 execute stripe-v2 --remote --file=migrations/0001_v2_initial.sql
    npx wrangler d1 execute stripe-v2 --remote --file=migrations/0002_plan_pricing.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0003_orders_and_fulfillment.sql
    ```
-2. **必须配置的 4 个 Secrets**：
-   `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`RESEND_API_KEY`、`ADMIN_SECRET`。
+2. **必须配置的 Secrets**：
+   `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`RESEND_API_KEY`、`ADMIN_SECRET`；启用外部履约 / `digital` 项目时必须额外配置 `FULFILLMENT_MASTER_KEY`（32 字节以上高熵随机字符串）。
 3. **绑定自定义域名避免国内网络阻断（强烈建议）**：
    - 在 Cloudflare Dashboard 打开 `stripe-v2` Worker → **Settings → Domains & Routes → `+ Add` → Custom Domain**，绑定托管于 Cloudflare DNS 的自定义子域（例如 `stripe.example.com`）。
    - 切勿仅从第三方 DNS 做普通 CNAME 指向 `*.workers.dev`，否则 Cloudflare 边缘会拒收不匹配的 Host 请求。
