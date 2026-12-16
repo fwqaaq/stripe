@@ -1484,6 +1484,93 @@ export function adminPage(authenticated: boolean): string {
       transition: background-color 150ms var(--ease-out);
     }
     .lic-row:last-child { border-bottom: 0; }
+    .order-filter-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) auto;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .order-row, .delivery-row {
+      display: grid;
+      grid-template-columns: minmax(230px, 1.5fr) minmax(170px, 1.1fr) minmax(150px, 0.9fr) auto;
+      gap: 12px;
+      align-items: center;
+      padding: 15px 20px;
+      border-bottom: 0.5px solid var(--sep);
+      transition: background-color 150ms var(--ease-out);
+    }
+    .order-row:last-child, .delivery-row:last-child { border-bottom: 0; }
+    .fulfill-panel {
+      margin-top: 16px;
+      padding: 16px;
+      border-radius: 16px;
+      background: var(--surface-2);
+      border: 0.5px solid var(--sep);
+      display: grid;
+      gap: 14px;
+    }
+    .fulfill-panel[hidden] { display: none; }
+    .fulfill-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .fulfill-switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 0.5px solid var(--sep);
+    }
+    .fulfill-secret-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 0.5px solid var(--sep);
+    }
+    .callout-warn {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--orange-tint);
+      border: 0.5px solid rgba(255, 149, 0, 0.28);
+      color: var(--label);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .callout-err {
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--red-tint);
+      border: 0.5px solid rgba(255, 59, 48, 0.28);
+      color: var(--red);
+      font-size: 13px;
+      line-height: 1.5;
+      margin-top: 14px;
+    }
+    .callout-err[hidden] { display: none; }
+    .secret-box {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 0.5px solid var(--sep-strong);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      word-break: break-all;
+      user-select: all;
+    }
     .key-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .meta { color: var(--secondary); font-size: 12.5px; }
 
@@ -1717,6 +1804,7 @@ export function adminPage(authenticated: boolean): string {
       .plan-card:hover { transform: translateY(-2px); border-color: var(--sep-strong); }
       .proj-row:hover { background: var(--surface-2); }
       .lic-row:hover { background: var(--surface-2); }
+      .order-row:hover, .delivery-row:hover { background: var(--surface-2); }
       .disclosure-btn:hover { background: var(--surface-3); }
       .eye-btn:hover { background: var(--surface-3); color: var(--label); }
       .dtp-preset-btn:hover:not(.active) { color: var(--label); background: var(--surface-3); }
@@ -1736,13 +1824,18 @@ export function adminPage(authenticated: boolean): string {
       .issue-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .issue-grid > button { grid-column: 1 / -1; }
       .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .order-filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .order-row, .delivery-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    }
+    @media (max-width: 900px) {
+      .island-center .seg-btn { padding: 0 11px; font-size: 13px; }
     }
     @media (max-width: 720px) {
       .island-nav { grid-template-columns: 1fr auto; border-radius: 22px; padding: 10px 12px; }
       .island-center { grid-column: 1 / -1; order: 3; width: 100%; }
       .island-center .seg { width: 100%; display: grid; }
       .kpi-grid { grid-template-columns: 1fr; }
-      .custom-grid, .form-grid, .issue-grid, .filter-grid, .lic-row { grid-template-columns: 1fr; }
+      .custom-grid, .form-grid, .issue-grid, .filter-grid, .order-filter-grid, .lic-row, .order-row, .delivery-row { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .dtp-backdrop {
@@ -1868,6 +1961,7 @@ function managementMarkup(): string {
           <span class="seg-thumb" aria-hidden="true"></span>
           <button class="seg-btn active" data-tab="products" role="tab" aria-selected="true" type="button">项目与定价</button>
           <button class="seg-btn" data-tab="licenses" role="tab" aria-selected="false" type="button">授权密钥</button>
+          <button class="seg-btn" data-tab="orders" role="tab" aria-selected="false" type="button">订单与履约</button>
           <button class="seg-btn" data-tab="donations" role="tab" aria-selected="false" type="button">赞赏记录</button>
         </div>
       </div>
@@ -2056,12 +2150,55 @@ function managementMarkup(): string {
                     <div class="seg full" id="prodKindSeg" role="group" aria-label="项目类型">
                       <span class="seg-thumb" aria-hidden="true"></span>
                       <button type="button" class="seg-btn active" data-kind="license">授权密钥</button>
+                      <button type="button" class="seg-btn" data-kind="digital">数字直付</button>
                       <button type="button" class="seg-btn" data-kind="donation">赞赏支持</button>
                     </div>
                   </div>
-                  <div class="field">
+                  <div class="field" id="prodPrefixField">
                     <label class="field-label" for="prodPrefix"><span>密钥前缀</span><span class="field-opt">最多 8 位</span></label>
                     <input class="ctl mono" id="prodPrefix" name="key_prefix" placeholder="BILI" maxlength="8">
+                  </div>
+                </div>
+
+                <div class="fulfill-panel" id="digitalFulfillmentPanel" hidden>
+                  <div class="fulfill-panel-head">
+                    <div>
+                      <div style="font-size:14px;font-weight:700">外部履约配置</div>
+                      <div class="meta">适用于由下游业务系统（如 ShopAnything）交付资源的数字直付商品</div>
+                    </div>
+                    <span class="badge blue">Digital 直付</span>
+                  </div>
+                  <div class="fulfill-switch-row">
+                    <div>
+                      <div style="font-size:13.5px;font-weight:600">发送平台购买确认邮件</div>
+                      <div class="meta">若下游系统已发送含下载链接的邮件，建议保持关闭以避免重复发信</div>
+                    </div>
+                    <label class="ios-switch" aria-label="发送平台购买确认邮件">
+                      <input type="checkbox" id="prodSendBuyerEmail" name="send_buyer_email">
+                      <span class="ios-track"><span class="ios-knob"></span></span>
+                    </label>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field full">
+                      <label class="field-label" for="prodFulfillmentWebhookUrl"><span>履约 Webhook URL</span><span class="field-opt">HTTPS</span></label>
+                      <input class="ctl mono" id="prodFulfillmentWebhookUrl" name="fulfillment_webhook_url" placeholder="https://shop.example.com/api/billing/webhook">
+                      <span class="field-hint">支付、退款、争议与订阅生命周期事件将通过 HMAC-SHA256 签名推送到此地址</span>
+                    </div>
+                    <div class="field full">
+                      <label class="field-label" for="prodFulfillmentRedirectUrl"><span>履约成功回跳 URL</span><span class="field-opt">可选占位符</span></label>
+                      <input class="ctl mono" id="prodFulfillmentRedirectUrl" name="fulfillment_redirect_url" placeholder="https://shop.example.com/done?sid={session_id}&amp;oid={order_id}&amp;item={external_item_id}">
+                      <span class="field-hint">支持 {session_id}、{order_id}、{external_item_id} 模板变量</span>
+                    </div>
+                  </div>
+                  <div class="fulfill-secret-row">
+                    <div>
+                      <div class="key-line">
+                        <span style="font-size:13.5px;font-weight:600">履约签名密钥</span>
+                        <span class="badge orange" id="fulfillmentSecretStatus">未配置</span>
+                      </div>
+                      <div class="meta" id="fulfillmentSecretHint" style="margin-top:3px">用于 Webhook HMAC-SHA256 签名与订单 Pull 接口鉴权</div>
+                    </div>
+                    <button class="btn secondary sm" id="fulfillmentSecretBtn" type="button">生成履约密钥</button>
                   </div>
                 </div>
 
@@ -2085,7 +2222,7 @@ function managementMarkup(): string {
                         <label class="field-label" for="prodSupport"><span>售后支持邮箱</span><span class="field-opt">可选</span></label>
                         <input class="ctl" id="prodSupport" name="support_email" placeholder="support@example.com">
                       </div>
-                      <div class="field">
+                      <div class="field" id="prodMaxActField">
                         <label class="field-label" for="prodMaxAct"><span>默认最大激活设备</span><span class="field-opt">留空不限</span></label>
                         <input class="ctl num" id="prodMaxAct" name="max_activations" type="number" min="1" max="1000" placeholder="不限制">
                       </div>
@@ -2097,13 +2234,15 @@ function managementMarkup(): string {
                           <button type="button" class="seg-btn" data-active="0">已停用</button>
                         </div>
                       </div>
-                      <div class="field full">
+                      <div class="field full" id="prodRedirectField">
                         <label class="field-label" for="prodRedirect"><span>回跳激活模板</span><span class="field-opt">支持 {{key}}</span></label>
                         <input class="ctl mono" id="prodRedirect" name="activation_redirect_template" placeholder="shortcuts://run-shortcut?name=bilibili&amp;input=text&amp;text=ACTIVATE:{{key}}">
                       </div>
                     </div>
                   </div>
                 </div>
+
+                <div class="callout-err" id="productFormError" role="alert" hidden></div>
 
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:20px;padding-top:16px;border-top:0.5px solid var(--sep)">
                   <button class="btn danger sm" id="deactivateProductBtn" type="button" hidden>停用此项目</button>
@@ -2185,7 +2324,60 @@ function managementMarkup(): string {
       </div>
     </section>
 
-    <!-- View 3: Donations -->
+    <!-- View 3: Orders & Fulfillments -->
+    <section class="view" id="view-orders" role="tabpanel" hidden>
+      <div class="order-filter-grid">
+        <select class="ctl" id="orderFilterProduct" aria-label="按项目筛选"><option value="">全部项目</option></select>
+        <select class="ctl" id="orderFilterStatus" aria-label="按订单状态筛选">
+          <option value="">全部订单状态</option>
+          <option value="paid">已支付 (paid)</option>
+          <option value="past_due">逾期 (past_due)</option>
+          <option value="partially_refunded">部分退款 (partially_refunded)</option>
+          <option value="refunded">已退款 (refunded)</option>
+          <option value="disputed">争议 (disputed)</option>
+          <option value="expired">已过期 (expired)</option>
+        </select>
+        <select class="ctl" id="orderFilterFulfillmentStatus" aria-label="按履约状态筛选">
+          <option value="">全部履约状态</option>
+          <option value="pending">待投递 (pending)</option>
+          <option value="delivered">已投递 (delivered)</option>
+          <option value="failed">投递失败 (failed)</option>
+          <option value="not_applicable">无需履约 (not_applicable)</option>
+        </select>
+        <input class="ctl" id="orderFilterEmail" placeholder="输入买家邮箱（回车查询）">
+        <button class="btn secondary" id="orderSearchBtn" type="button">筛选</button>
+      </div>
+
+      <div class="bezel" style="margin-bottom:16px">
+        <div class="bezel-core">
+          <div class="panel-h">
+            <h2>订单列表</h2>
+            <span class="meta num" id="ordersCountMeta"></span>
+          </div>
+          <div id="orderList"></div>
+        </div>
+      </div>
+
+      <div class="bezel">
+        <div class="bezel-core">
+          <div class="panel-h">
+            <h2>履约投递记录</h2>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <select class="ctl" id="deliveryFilterStatus" aria-label="按投递状态筛选" style="width:auto;height:34px;font-size:12.5px;padding:0 28px 0 10px">
+                <option value="">全部投递状态</option>
+                <option value="pending">待投递 (pending)</option>
+                <option value="delivered">已投递 (delivered)</option>
+                <option value="failed">投递失败 (failed)</option>
+              </select>
+              <span class="meta num" id="deliveriesCountMeta"></span>
+            </div>
+          </div>
+          <div id="fulfillmentDeliveryList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 4: Donations -->
     <section class="view" id="view-donations" role="tabpanel" hidden>
       <div class="bezel">
         <div class="bezel-core">
@@ -2402,6 +2594,35 @@ function modalsMarkup(): string {
           <button class="btn primary sm" id="cpSubmitBtn" type="submit">创建自定义套餐</button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <!-- Sheet 5: One-time Fulfillment Secret Viewer -->
+  <dialog class="sheet" id="fulfillmentSecretDialog">
+    <div class="sheet-core">
+      <div class="sheet-grab-zone" data-sheet-drag><span class="sheet-grabber"></span></div>
+      <div class="sheet-h">
+        <div>
+          <h3>履约密钥（仅显示一次）</h3>
+          <div class="meta mono" id="fulfillmentSecretProdMeta" style="margin-top:2px"></div>
+        </div>
+        <button class="btn secondary xs pill" type="button" data-close-dialog="fulfillmentSecretDialog">关闭</button>
+      </div>
+      <div class="sheet-b">
+        <div class="callout-warn">
+          <strong>请立即保存此密钥：</strong>明文履约密钥<strong>仅显示一次</strong>，请立即复制到下游业务系统（如 ShopAnything）。关闭此弹窗后明文将从页面清除且服务端无法再次查看，如需更换只能轮换生成新密钥。
+        </div>
+        <div class="secret-box" id="fulfillmentSecretValue" aria-label="履约密钥明文"></div>
+        <div style="display:flex;justify-content:flex-end;margin-top:12px">
+          <button class="btn primary sm copy-btn" id="copyFulfillmentSecretBtn" type="button">
+            <span class="copy-state idle">复制履约密钥</span>
+            <span class="copy-state done">✓ 已复制</span>
+          </button>
+        </div>
+      </div>
+      <div class="sheet-f">
+        <button class="btn secondary sm" type="button" data-close-dialog="fulfillmentSecretDialog">我已保存并关闭</button>
+      </div>
     </div>
   </dialog>
 
@@ -2681,6 +2902,9 @@ function managementScript(): string {
       var SYMBOLS = { usd: '$', cny: '¥', jpy: '¥', hkd: 'HK$', eur: '€', gbp: '£', sgd: 'S$', cad: 'CA$', aud: 'A$', twd: 'NT$' };
       var ZERO_DEC = { jpy: 1, krw: 1, vnd: 1, clp: 1 };
       var STATUS_LABELS = { active: '活跃', past_due: '逾期', revoked: '已撤销', refunded: '已退款', expired: '已过期', cancelled: '已取消' };
+      var KIND_LABELS = { license: '授权密钥', digital: '数字直付', donation: '赞赏支持' };
+      var ORDER_STATUS_LABELS = { paid: '已支付', past_due: '逾期', partially_refunded: '部分退款', refunded: '已退款', disputed: '争议', expired: '已过期' };
+      var FULFILLMENT_STATUS_LABELS = { not_applicable: '无需履约', pending: '待投递', delivered: '已投递', failed: '投递失败' };
       var CYCLE_LABELS = { 'month:1': '/ 月', 'month:3': '/ 季', 'year:1': '/ 年', 'week:1': '/ 周', 'day:1': '/ 天' };
 
       function esc(s) {
@@ -2692,7 +2916,12 @@ function managementScript(): string {
       async function api(url, opts) {
         var res = await fetch(url, opts);
         var data = await res.json().catch(function () { return {}; });
-        if (!res.ok) throw new Error(data.error || ('请求失败 (HTTP ' + res.status + ')'));
+        if (!res.ok) {
+          var err = new Error(data.error || ('请求失败 (HTTP ' + res.status + ')'));
+          err.code = data.code;
+          err.status = res.status;
+          throw err;
+        }
         return data;
       }
 
@@ -2819,12 +3048,30 @@ function managementScript(): string {
         updateStageRecede();
       }
 
+      function clearFulfillmentSecretDialog() {
+        var valEl = document.getElementById('fulfillmentSecretValue');
+        var metaEl = document.getElementById('fulfillmentSecretProdMeta');
+        if (valEl) valEl.textContent = '';
+        if (metaEl) metaEl.textContent = '';
+      }
+
       function closeSheet(d) {
         if (!d) return;
         d.style.transform = '';
         d.style.opacity = '';
+        if (d.id === 'fulfillmentSecretDialog') clearFulfillmentSecretDialog();
         if (d.open) d.close();
         updateStageRecede();
+      }
+
+      var secretDialogEl = document.getElementById('fulfillmentSecretDialog');
+      if (secretDialogEl) secretDialogEl.addEventListener('close', clearFulfillmentSecretDialog);
+      var copySecretBtn = document.getElementById('copyFulfillmentSecretBtn');
+      if (copySecretBtn) {
+        copySecretBtn.addEventListener('click', function () {
+          var secretVal = (document.getElementById('fulfillmentSecretValue').textContent || '').trim();
+          if (secretVal) copyText(secretVal, copySecretBtn, '已复制履约密钥');
+        });
       }
 
       document.querySelectorAll('dialog.sheet').forEach(function (dialog) {
@@ -2982,6 +3229,7 @@ function managementScript(): string {
         var target = btn.dataset.tab;
         document.querySelectorAll('.view').forEach(function (v) { v.hidden = v.id !== 'view-' + target; });
         if (target === 'licenses') loadLicenses();
+        if (target === 'orders') loadOrdersAndFulfillments();
         if (target === 'donations') loadDonations();
         requestAnimationFrame(function () {
           springControllers.forEach(function (c) { c.sync(true); });
@@ -3000,8 +3248,55 @@ function managementScript(): string {
         syncCustomPlanModalUI();
       });
 
+      function updateFulfillmentSecretStatusUI(prod) {
+        var badgeEl = document.getElementById('fulfillmentSecretStatus');
+        var hintEl = document.getElementById('fulfillmentSecretHint');
+        var btnEl = document.getElementById('fulfillmentSecretBtn');
+        if (!badgeEl || !hintEl || !btnEl) return;
+        if (!selectedId || !prod) {
+          badgeEl.className = 'badge';
+          badgeEl.textContent = '待保存项目';
+          hintEl.textContent = '请先保存创建项目，再生成用于 Webhook 与 Pull 鉴权的履约密钥';
+          btnEl.textContent = '保存后可生成';
+          btnEl.disabled = true;
+          return;
+        }
+        btnEl.disabled = false;
+        if (prod.has_fulfillment_secret) {
+          badgeEl.className = 'badge green';
+          badgeEl.textContent = '已配置';
+          hintEl.textContent = '已生成加密存储的履约密钥；轮换后旧密钥将立即失效';
+          btnEl.textContent = '轮换履约密钥';
+        } else {
+          badgeEl.className = 'badge orange';
+          badgeEl.textContent = '未配置';
+          hintEl.textContent = '用于 Webhook HMAC-SHA256 签名与订单 Pull 接口鉴权';
+          btnEl.textContent = '生成履约密钥';
+        }
+      }
+
+      function syncProductKindUI(kind) {
+        var normKind = kind === 'digital' ? 'digital' : (kind === 'donation' ? 'donation' : 'license');
+        var isDigital = normKind === 'digital';
+        var prefixField = document.getElementById('prodPrefixField');
+        var maxActField = document.getElementById('prodMaxActField');
+        var redirectField = document.getElementById('prodRedirectField');
+        var digitalPanel = document.getElementById('digitalFulfillmentPanel');
+        if (prefixField) prefixField.hidden = isDigital;
+        if (maxActField) maxActField.hidden = isDigital;
+        if (redirectField) redirectField.hidden = isDigital;
+        if (digitalPanel) digitalPanel.hidden = !isDigital;
+        if (isDigital) {
+          var prod = products.find(function (p) { return p.id === selectedId; }) || null;
+          updateFulfillmentSecretStatusUI(prod);
+        }
+      }
+
       var prodKindCtrl = initSpringSeg('prodKindSeg', function (btn) {
-        document.getElementById('prodKindInput').value = btn.dataset.kind;
+        var nextKind = btn.dataset.kind;
+        document.getElementById('prodKindInput').value = nextKind;
+        syncProductKindUI(nextKind);
+        if (selectedId) syncMatrixDefaultsForKind(nextKind);
       });
 
       var prodActiveCtrl = initSpringSeg('prodActiveSeg', function (btn) {
@@ -3058,6 +3353,7 @@ function managementScript(): string {
           suffix: '/ 月',
           icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="14" height="12" rx="2.5"/><path d="M3 8.5h14M7 2.8v3M13 2.8v3"/></svg>',
           license: { code: 'pro-monthly', name: 'Pro 月度会员', entitlements: 'pro' },
+          digital: { code: 'digital-monthly', name: '数字商品月付', entitlements: '' },
           donation: { code: 'sponsor-monthly', name: '月度赞助', entitlements: '' },
           prices: { usd: '4.99', cny: '19.90', hkd: '38', eur: '4.99', gbp: '3.99', jpy: '700', sgd: '6.90', twd: '150' }
         },
@@ -3072,6 +3368,7 @@ function managementScript(): string {
           suffix: '/ 季',
           icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><path d="M10 6.2V10l2.8 1.6"/></svg>',
           license: { code: 'pro-quarterly', name: 'Pro 季度会员', entitlements: 'pro' },
+          digital: { code: 'digital-quarterly', name: '数字商品季付', entitlements: '' },
           donation: { code: 'sponsor-quarterly', name: '季度赞助', entitlements: '' },
           prices: { usd: '12.99', cny: '49.90', hkd: '98', eur: '12.99', gbp: '9.99', jpy: '1900', sgd: '17.90', twd: '390' }
         },
@@ -3086,6 +3383,7 @@ function managementScript(): string {
           suffix: '/ 年',
           icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.8l2 4.3 4.7.6-3.4 3.3.8 4.7L10 13.4l-4.1 2.3.8-4.7-3.4-3.3 4.7-.6 2-4.3z"/></svg>',
           license: { code: 'pro-yearly', name: 'Pro 年度会员', entitlements: 'pro' },
+          digital: { code: 'digital-yearly', name: '数字商品年付', entitlements: '' },
           donation: { code: 'sponsor-yearly', name: '年度赞助', entitlements: '' },
           prices: { usd: '39.99', cny: '168', hkd: '298', eur: '39.99', gbp: '32.99', jpy: '5800', sgd: '54.90', twd: '1190' }
         },
@@ -3100,6 +3398,7 @@ function managementScript(): string {
           suffix: '/ 周',
           icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v2M10 15v2M3 10h2M15 10h2"/><circle cx="10" cy="10" r="4"/></svg>',
           license: { code: 'pro-weekly', name: 'Pro 周度会员', entitlements: 'pro' },
+          digital: { code: 'digital-weekly', name: '数字商品周付', entitlements: '' },
           donation: { code: 'sponsor-weekly', name: '每周赞助', entitlements: '' },
           prices: { usd: '1.99', cny: '9.90', hkd: '15', eur: '1.99', gbp: '1.49', jpy: '300', sgd: '2.90', twd: '60' }
         },
@@ -3114,6 +3413,7 @@ function managementScript(): string {
           suffix: '买断',
           icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3l6 2.5v4.6c0 3.7-2.4 6.8-6 7.9-3.6-1.1-6-4.2-6-7.9V5.5L10 3z"/><path d="M7.5 10.2l1.8 1.8 3.3-3.4"/></svg>',
           license: { code: 'pro-lifetime', name: 'Pro 终身买断', entitlements: 'pro' },
+          digital: { code: 'digital-once', name: '数字商品单次购买', entitlements: '' },
           donation: { code: 'coffee-once', name: '一次性打赏', entitlements: '' },
           prices: { usd: '49.99', cny: '198', hkd: '388', eur: '49.99', gbp: '39.99', jpy: '6800', sgd: '68', twd: '1490' }
         }
@@ -3147,9 +3447,51 @@ function managementScript(): string {
         return Number.isInteger(num) ? (sym + num.toLocaleString('en-US')) : (sym + num.toFixed(2));
       }
 
+      function isPresetDefaultField(def, field, val) {
+        var clean = String(val == null ? '' : val).trim();
+        return ['license', 'digital', 'donation'].some(function (k) {
+          return def[k] && String(def[k][field] || '').trim() === clean;
+        });
+      }
+
+      function syncMatrixDefaultsForKind(nextKind) {
+        var normKind = nextKind === 'donation' ? 'donation' : (nextKind === 'digital' ? 'digital' : 'license');
+        var host = document.getElementById('tierMatrix');
+        if (!host) return;
+        PLAN_PRESETS.forEach(function (def) {
+          var st = matrixState[def.key];
+          if (!st) return;
+          var maxEl = host.querySelector('[data-tier-key="' + def.key + '"][data-tier-field="maxActivations"]');
+          if (maxEl && maxEl.closest('.field')) {
+            maxEl.closest('.field').hidden = normKind === 'digital';
+          }
+          if (st.planId) return;
+          var targetCopy = def[normKind];
+          if (!st.codeTouched || isPresetDefaultField(def, 'code', st.code)) {
+            st.code = targetCopy.code;
+            st.codeTouched = false;
+            var codeIn = host.querySelector('[data-tier-key="' + def.key + '"][data-tier-field="code"]');
+            if (codeIn) codeIn.value = st.code;
+          }
+          if (!st.nameTouched || isPresetDefaultField(def, 'name', st.name)) {
+            st.name = targetCopy.name;
+            st.nameTouched = false;
+            var nameIn = host.querySelector('[data-tier-key="' + def.key + '"][data-tier-field="name"]');
+            if (nameIn) nameIn.value = st.name;
+          }
+          if (!st.entitlementsTouched || isPresetDefaultField(def, 'entitlements', st.entitlements)) {
+            st.entitlements = targetCopy.entitlements;
+            st.entitlementsTouched = false;
+            var entIn = host.querySelector('[data-tier-key="' + def.key + '"][data-tier-field="entitlements"]');
+            if (entIn) entIn.value = st.entitlements;
+          }
+        });
+        updateMatrixSummaryAndPreview();
+      }
+
       function buildMatrixStateForProduct(product) {
         var plans = (product && product.plans) || [];
-        var kind = product && product.kind === 'donation' ? 'donation' : 'license';
+        var kind = product && product.kind === 'donation' ? 'donation' : (product && product.kind === 'digital' ? 'digital' : 'license');
         var defaultCur = document.getElementById('matrixDefaultCurrency').value || 'usd';
         var consumedIds = {};
         matrixState = {};
@@ -3161,7 +3503,7 @@ function managementScript(): string {
               var pl = plans[i];
               if (consumedIds[pl.id]) continue;
               if (pass === 0 && !pl.active) continue;
-              var codeHit = pl.code === def.license.code || pl.code === def.donation.code;
+              var codeHit = pl.code === def.license.code || pl.code === def.digital.code || pl.code === def.donation.code;
               var shapeHit =
                 pl.mode === def.mode &&
                 (def.mode === 'payment' ||
@@ -3193,6 +3535,9 @@ function managementScript(): string {
               entitlements: entsStr,
               maxActivations: maxStr,
               amountTouched: Boolean(amt),
+              codeTouched: true,
+              nameTouched: true,
+              entitlementsTouched: true,
               orig: {
                 active: Boolean(matched.active),
                 name: matched.name,
@@ -3219,6 +3564,9 @@ function managementScript(): string {
               entitlements: copy.entitlements,
               maxActivations: '',
               amountTouched: false,
+              codeTouched: false,
+              nameTouched: false,
+              entitlementsTouched: false,
               orig: null
             };
           }
@@ -3363,6 +3711,7 @@ function managementScript(): string {
         host.innerHTML = PLAN_PRESETS.map(function (def, idx) {
           var st = matrixState[def.key];
           var isZero = Boolean(ZERO_DEC[st.currency]);
+          var isDigitalKind = (document.getElementById('prodKindInput').value || product.kind) === 'digital';
           var checkoutUrl = window.location.origin + '/v1/checkout/' + encodeURIComponent(product.id) + '/' + encodeURIComponent(st.code);
           var isOnceCls = def.mode === 'payment' ? ' is-once' : '';
           var onCls = st.enabled ? ' is-on' : '';
@@ -3414,7 +3763,7 @@ function managementScript(): string {
                       '<label class="field-label"><span>权限标签</span><span class="field-opt">逗号分隔</span></label>' +
                       '<input class="ctl" data-tier-field="entitlements" data-tier-key="' + esc(def.key) + '" value="' + esc(st.entitlements) + '" placeholder="pro, hd_4k">' +
                     '</div>' +
-                    '<div class="field">' +
+                    '<div class="field"' + (isDigitalKind ? ' hidden' : '') + '>' +
                       '<label class="field-label"><span>最大激活设备</span><span class="field-opt">留空继承项目</span></label>' +
                       '<input class="ctl num" type="number" min="1" max="1000" data-tier-field="maxActivations" data-tier-key="' + esc(def.key) + '" value="' + esc(st.maxActivations) + '" placeholder="继承项目设置">' +
                     '</div>' +
@@ -3474,6 +3823,9 @@ function managementScript(): string {
               st.amountTouched = el.value.trim().length > 0;
             } else {
               st[field] = el.value;
+              if (field === 'code') st.codeTouched = true;
+              if (field === 'name') st.nameTouched = true;
+              if (field === 'entitlements') st.entitlementsTouched = true;
             }
             updateMatrixSummaryAndPreview();
           };
@@ -3821,7 +4173,11 @@ function managementScript(): string {
         spotDot.className = 'spot-dot' + (activeProd.active ? '' : ' off');
         spotBadge.textContent = activeProd.active ? ('运行中 · ' + activeProd.id) : ('已停用 · ' + activeProd.id);
         spotTitle.textContent = activeProd.name;
-        spotSub.textContent = (activeProd.kind === 'donation' ? '赞赏支持项目' : '授权密钥项目') + ' · 共 ' + planCount + ' 个套餐（' + activeCount + ' 个启用中）';
+        var kindDesc = activeProd.kind === 'donation' ? '赞赏支持项目' : (activeProd.kind === 'digital' ? '数字直付项目' : '授权密钥项目');
+        var secretDesc = activeProd.kind === 'digital'
+          ? (' · ' + (activeProd.has_fulfillment_secret ? '已配置履约密钥' : '未配置履约密钥'))
+          : '';
+        spotSub.textContent = kindDesc + ' · 共 ' + planCount + ' 个套餐（' + activeCount + ' 个启用中）' + secretDesc;
         spotActions.innerHTML =
           '<a class="btn btn-bib light-pill" href="' + landingPath + '" target="_blank" rel="noopener"><span>预览买家定价页</span><span class="bib-orb"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5M6 5h5v5"/></svg></span></a>' +
           '<button class="btn btn-bib glass-pill copy-btn" id="spotCopyLanding" type="button">' +
@@ -3868,12 +4224,20 @@ function managementScript(): string {
         el.innerHTML = products.map(function (p) {
           var sel = p.id === selectedId ? ' selected' : '';
           var planCount = p.plans ? p.plans.length : 0;
+          var kindBadgeCls = p.kind === 'digital' ? 'blue' : (p.kind === 'donation' ? 'orange' : '');
+          var kindLabel = KIND_LABELS[p.kind] || p.kind;
+          var secretMeta = p.kind === 'digital'
+            ? (' · ' + (p.has_fulfillment_secret ? '已配密钥' : '未配密钥'))
+            : '';
           return '<button type="button" class="proj-row' + sel + '" data-id="' + esc(p.id) + '">' +
             '<div style="min-width:0">' +
               '<div class="proj-name">' + esc(p.name) + '</div>' +
-              '<div class="proj-sub num">' + esc(p.id) + ' · ' + planCount + ' 个套餐</div>' +
+              '<div class="proj-sub num">' + esc(p.id) + ' · ' + planCount + ' 个套餐' + esc(secretMeta) + '</div>' +
             '</div>' +
-            '<span class="badge ' + (p.active ? 'green' : 'red') + '">' + (p.active ? '启用' : '停用') + '</span>' +
+            '<div class="badges" style="flex-shrink:0">' +
+              '<span class="badge ' + kindBadgeCls + '">' + esc(kindLabel) + '</span>' +
+              '<span class="badge ' + (p.active ? 'green' : 'red') + '">' + (p.active ? '启用' : '停用') + '</span>' +
+            '</div>' +
           '</button>';
         }).join('');
 
@@ -4418,6 +4782,15 @@ function managementScript(): string {
           return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>';
         }).join('');
         f.value = cur;
+
+        var ofp = document.getElementById('orderFilterProduct');
+        if (ofp) {
+          var ocur = ofp.value;
+          ofp.innerHTML = '<option value="">全部项目</option>' + products.map(function (p) {
+            return '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>';
+          }).join('');
+          ofp.value = ocur;
+        }
       }
 
       function syncIssuePlanOptions(preserveSelection) {
@@ -4482,6 +4855,12 @@ function managementScript(): string {
         document.getElementById('prodActiveInput').value = '1';
         setSegByData(prodKindCtrl, 'data-kind', 'license');
         setSegByData(prodActiveCtrl, 'data-active', '1');
+        if (f.elements.send_buyer_email) f.elements.send_buyer_email.checked = false;
+        if (f.elements.fulfillment_webhook_url) f.elements.fulfillment_webhook_url.value = '';
+        if (f.elements.fulfillment_redirect_url) f.elements.fulfillment_redirect_url.value = '';
+        var errBox = document.getElementById('productFormError');
+        if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+        syncProductKindUI('license');
         advAcc.classList.remove('open');
         advBtn.setAttribute('aria-expanded', 'false');
         document.getElementById('detailStageTitle').textContent = '新建收款项目';
@@ -4510,9 +4889,19 @@ function managementScript(): string {
         f.elements.support_email.value = p.support_email || '';
         f.elements.max_activations.value = p.max_activations == null ? '' : String(p.max_activations);
         f.elements.activation_redirect_template.value = p.activation_redirect_template || '';
+        if (f.elements.send_buyer_email) f.elements.send_buyer_email.checked = Boolean(p.send_buyer_email);
+        if (f.elements.fulfillment_webhook_url) f.elements.fulfillment_webhook_url.value = p.fulfillment_webhook_url || '';
+        if (f.elements.fulfillment_redirect_url) f.elements.fulfillment_redirect_url.value = p.fulfillment_redirect_url || '';
+        var errBox = document.getElementById('productFormError');
+        if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+        syncProductKindUI(p.kind);
 
+        var kindTxt = KIND_LABELS[p.kind] || p.kind;
+        var secretTxt = p.kind === 'digital'
+          ? (' · 履约密钥: ' + (p.has_fulfillment_secret ? '已配置' : '未配置'))
+          : '';
         document.getElementById('detailStageTitle').textContent = p.name;
-        document.getElementById('detailStageSub').textContent = '项目 ID: ' + p.id + (p.stripe_product_id ? (' · Stripe: ' + p.stripe_product_id) : '');
+        document.getElementById('detailStageSub').textContent = kindTxt + ' · ID: ' + p.id + (p.stripe_product_id ? (' · Stripe: ' + p.stripe_product_id) : '') + secretTxt;
         document.getElementById('saveProductBtnLabel').textContent = '保存项目配置';
         document.getElementById('deactivateProductBtn').hidden = !p.active;
 
@@ -4597,18 +4986,27 @@ function managementScript(): string {
         var f = e.target;
         var btn = document.getElementById('saveProductBtn');
         var label = document.getElementById('saveProductBtnLabel');
+        var errBox = document.getElementById('productFormError');
+        if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+        var kind = f.elements.kind.value;
         var payload = {
           id: f.elements.id.value.trim(),
           name: f.elements.name.value.trim(),
-          kind: f.elements.kind.value,
-          key_prefix: f.elements.key_prefix.value.trim(),
+          kind: kind,
           allowed_origins: f.elements.allowed_origins.value.trim(),
           from_name: f.elements.from_name.value.trim() || null,
           support_email: f.elements.support_email.value.trim() || null,
-          max_activations: f.elements.max_activations.value.trim() ? Number(f.elements.max_activations.value) : null,
-          activation_redirect_template: f.elements.activation_redirect_template.value.trim() || null,
           active: Number(f.elements.active.value),
         };
+        if (kind === 'digital') {
+          payload.send_buyer_email = f.elements.send_buyer_email && f.elements.send_buyer_email.checked ? 1 : 0;
+          payload.fulfillment_webhook_url = f.elements.fulfillment_webhook_url ? (f.elements.fulfillment_webhook_url.value.trim() || null) : null;
+          payload.fulfillment_redirect_url = f.elements.fulfillment_redirect_url ? (f.elements.fulfillment_redirect_url.value.trim() || null) : null;
+        } else {
+          payload.key_prefix = f.elements.key_prefix.value.trim();
+          payload.max_activations = f.elements.max_activations.value.trim() ? Number(f.elements.max_activations.value) : null;
+          payload.activation_redirect_template = f.elements.activation_redirect_template.value.trim() || null;
+        }
         setBusy(btn, true, label, '保存中...');
         try {
           var createdNew = !selectedId;
@@ -4636,11 +5034,61 @@ function managementScript(): string {
             if (p) fillProductForm(p, true);
           }
         } catch (err) {
+          if (errBox) {
+            errBox.textContent = err.message;
+            errBox.hidden = false;
+          }
           showToast(err.message, true);
         } finally {
           setBusy(btn, false, label);
         }
       });
+
+      var secretBtn = document.getElementById('fulfillmentSecretBtn');
+      if (secretBtn) {
+        secretBtn.addEventListener('click', function () {
+          if (!selectedId) return;
+          var prod = products.find(function (p) { return p.id === selectedId; });
+          if (!prod) return;
+          var runGenerateSecret = async function () {
+            var errBox = document.getElementById('productFormError');
+            if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+            setBusy(secretBtn, true, secretBtn, '生成中...');
+            try {
+              var res = await api('/admin/api/products/' + encodeURIComponent(prod.id) + '/fulfillment-secret', {
+                method: 'POST',
+              });
+              document.getElementById('fulfillmentSecretProdMeta').textContent = '项目：' + prod.name + ' (' + prod.id + ')';
+              document.getElementById('fulfillmentSecretValue').textContent = res.secret || '';
+              openSheet('fulfillmentSecretDialog');
+              await loadProducts();
+            } catch (err) {
+              var msg = (err.code === 'MISSING_MASTER_KEY' || /FULFILLMENT_MASTER_KEY/i.test(err.message))
+                ? '服务端未配置 FULFILLMENT_MASTER_KEY，无法生成或轮换履约密钥，请先在 Worker Secret 中配置后再试。'
+                : err.message;
+              if (errBox) {
+                errBox.textContent = msg;
+                errBox.hidden = false;
+              }
+              showToast(msg, true);
+              if (prod.has_fulfillment_secret) throw new Error(msg);
+            } finally {
+              setBusy(secretBtn, false, secretBtn);
+            }
+          };
+
+          if (prod.has_fulfillment_secret) {
+            openConfirm(
+              '轮换履约密钥',
+              '确认要轮换「' + prod.name + '」的履约密钥吗？旧密钥将在生成新密钥后立即失效，下游系统需同步更新配置。',
+              '确认轮换',
+              runGenerateSecret
+            );
+          } else {
+            runGenerateSecret();
+          }
+        });
+      }
 
       document.getElementById('deactivateProductBtn').addEventListener('click', function () {
         if (!selectedId) return;
@@ -4850,6 +5298,153 @@ function managementScript(): string {
         }
       });
 
+      /* Orders & Fulfillment Deliveries */
+      async function loadOrdersAndFulfillments(silent) {
+        var orderEl = document.getElementById('orderList');
+        var delEl = document.getElementById('fulfillmentDeliveryList');
+        var orderMetaEl = document.getElementById('ordersCountMeta');
+        var delMetaEl = document.getElementById('deliveriesCountMeta');
+        if (!orderEl || !delEl) return;
+        if (!silent) {
+          orderEl.innerHTML = skeletonHtml(3);
+          delEl.innerHTML = skeletonHtml(3);
+        }
+
+        var pid = document.getElementById('orderFilterProduct').value;
+        var st = document.getElementById('orderFilterStatus').value;
+        var fst = document.getElementById('orderFilterFulfillmentStatus').value;
+        var em = document.getElementById('orderFilterEmail').value.trim();
+        var delSt = document.getElementById('deliveryFilterStatus').value;
+
+        var orderQs = new URLSearchParams();
+        if (pid) orderQs.set('productId', pid);
+        if (st) orderQs.set('status', st);
+        if (fst) orderQs.set('fulfillmentStatus', fst);
+        if (em) orderQs.set('email', em);
+        orderQs.set('limit', '50');
+
+        var delQs = new URLSearchParams();
+        if (pid) delQs.set('productId', pid);
+        if (delSt) delQs.set('status', delSt);
+        delQs.set('limit', '50');
+
+        try {
+          var results = await Promise.all([
+            api('/admin/api/orders?' + orderQs.toString()),
+            api('/admin/api/fulfillments?' + delQs.toString()),
+          ]);
+          var orders = (results[0] && results[0].orders) || [];
+          var deliveries = (results[1] && results[1].deliveries) || [];
+
+          if (orderMetaEl) orderMetaEl.textContent = orders.length + ' 笔';
+          if (delMetaEl) delMetaEl.textContent = deliveries.length + ' 条';
+
+          if (!orders.length) {
+            orderEl.innerHTML = emptyHtml('暂无匹配订单', '调整筛选条件，或等待买家完成结账后在此查看');
+          } else {
+            orderEl.innerHTML = orders.map(function (o) {
+              var cur = (o.currency || '').toLowerCase();
+              var sym = SYMBOLS[cur] || (cur ? cur.toUpperCase() + ' ' : '');
+              var amt = o.amount_total != null
+                ? (ZERO_DEC[cur] ? (sym + o.amount_total) : (sym + (o.amount_total / 100).toFixed(2)))
+                : '—';
+              var ordCls = o.status === 'paid' ? 'green' : (o.status === 'past_due' || o.status === 'partially_refunded' ? 'orange' : 'red');
+              var ordTxt = ORDER_STATUS_LABELS[o.status] || o.status;
+              var fulCls = o.fulfillment_status === 'delivered' ? 'green' : (o.fulfillment_status === 'pending' ? 'orange' : (o.fulfillment_status === 'failed' ? 'red' : ''));
+              var fulTxt = FULFILLMENT_STATUS_LABELS[o.fulfillment_status] || o.fulfillment_status;
+              var extItem = o.external_item_name || o.external_item_id
+                ? ((o.external_item_name ? (esc(o.external_item_name) + ' ') : '') + (o.external_item_id ? ('<span class="mono">(' + esc(o.external_item_id) + ')</span>') : '') + (o.quantity > 1 ? (' ×' + esc(o.quantity)) : ''))
+                : '—';
+              return '<div class="order-row">' +
+                '<div>' +
+                  '<div class="mono" style="font-size:12.5px;font-weight:700">' + esc(o.id) + '</div>' +
+                  '<div style="font-weight:550;margin-top:2px">' + esc(o.email) + '</div>' +
+                  '<div class="meta num" style="margin-top:2px">' + esc(formatLocalDateTime(o.created_at)) + '</div>' +
+                '</div>' +
+                '<div>' +
+                  '<div><strong>' + esc(o.product_id) + '</strong> · <span class="badge blue mono">' + esc(o.plan_code || '—') + '</span></div>' +
+                  '<div class="meta" style="margin-top:4px">外部商品：' + extItem + '</div>' +
+                '</div>' +
+                '<div class="mono num" style="font-size:14.5px;font-weight:700">' + esc(amt) + ' <span class="meta" style="font-weight:500">' + esc((o.currency || '').toUpperCase()) + '</span></div>' +
+                '<div class="badges" style="justify-content:flex-end">' +
+                  '<span class="badge ' + ordCls + '">' + esc(ordTxt) + '</span>' +
+                  '<span class="badge ' + fulCls + '">' + esc(fulTxt) + '</span>' +
+                '</div>' +
+              '</div>';
+            }).join('');
+          }
+
+          if (!deliveries.length) {
+            delEl.innerHTML = emptyHtml('暂无履约投递记录', '数字直付商品的 Webhook 投递日志会展示在这里');
+          } else {
+            delEl.innerHTML = deliveries.map(function (d) {
+              var stCls = d.status === 'delivered' ? 'green' : (d.status === 'pending' ? 'orange' : 'red');
+              var stTxt = FULFILLMENT_STATUS_LABELS[d.status] || d.status;
+              var canRetry = d.status === 'pending' || d.status === 'failed';
+              var httpMeta = d.last_http_status != null ? ('HTTP ' + d.last_http_status) : '未响应';
+              var errLine = d.last_error ? ('<div class="meta" style="color:var(--red);margin-top:3px;word-break:break-all">' + esc(d.last_error) + '</div>') : '';
+              return '<div class="delivery-row">' +
+                '<div style="min-width:0">' +
+                  '<div class="badges">' +
+                    '<span class="badge blue mono">' + esc(d.event_type) + '</span>' +
+                    '<span class="mono" style="font-size:12px;font-weight:650">' + esc(d.event_id) + '</span>' +
+                  '</div>' +
+                  '<div class="meta mono" style="margin-top:4px;word-break:break-all">' + esc(d.target_url || '未配置 Webhook URL') + '</div>' +
+                  errLine +
+                '</div>' +
+                '<div>' +
+                  '<div class="badges">' +
+                    '<span class="badge ' + stCls + '">' + esc(stTxt) + '</span>' +
+                    '<span class="badge num">尝试 ' + esc(d.attempt_count) + ' 次</span>' +
+                    '<span class="badge num">' + esc(httpMeta) + '</span>' +
+                  '</div>' +
+                  '<div class="meta num" style="margin-top:4px">' + esc(formatLocalDateTime(d.delivered_at || d.updated_at || d.created_at)) + '</div>' +
+                '</div>' +
+                '<div style="display:flex;justify-content:flex-end">' +
+                  (canRetry
+                    ? '<button type="button" class="btn secondary xs" data-retry-fulfillment="' + esc(d.event_id) + '">重推</button>'
+                    : '<span class="meta">已完成</span>') +
+                '</div>' +
+              '</div>';
+            }).join('');
+
+            delEl.querySelectorAll('[data-retry-fulfillment]').forEach(function (btn) {
+              btn.addEventListener('click', async function () {
+                var eventId = btn.dataset.retryFulfillment;
+                setBusy(btn, true, btn, '重推中...');
+                try {
+                  var res = await api('/admin/api/fulfillments/' + encodeURIComponent(eventId) + '/retry', { method: 'POST' });
+                  if (res.ok) {
+                    var already = res.result && res.result.status === 'already_delivered';
+                    showToast(already ? '该履约事件此前已投递成功' : '履约事件重推成功');
+                  } else {
+                    var reason = (res.result && res.result.error) || '投递失败，请查看错误详情';
+                    showToast('重推失败：' + reason, true);
+                  }
+                  await loadOrdersAndFulfillments(true);
+                } catch (err) {
+                  showToast(err.message, true);
+                  setBusy(btn, false, btn);
+                }
+              });
+            });
+          }
+        } catch (err) {
+          orderEl.innerHTML = emptyHtml('加载订单与履约失败', err.message);
+          delEl.innerHTML = emptyHtml('加载履约记录失败', err.message);
+          showToast(err.message, true);
+        }
+      }
+
+      document.getElementById('orderSearchBtn').addEventListener('click', function () { loadOrdersAndFulfillments(); });
+      document.getElementById('orderFilterProduct').addEventListener('change', function () { loadOrdersAndFulfillments(); });
+      document.getElementById('orderFilterStatus').addEventListener('change', function () { loadOrdersAndFulfillments(); });
+      document.getElementById('orderFilterFulfillmentStatus').addEventListener('change', function () { loadOrdersAndFulfillments(); });
+      document.getElementById('deliveryFilterStatus').addEventListener('change', function () { loadOrdersAndFulfillments(); });
+      document.getElementById('orderFilterEmail').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); loadOrdersAndFulfillments(); }
+      });
+
       /* Donations */
       async function loadDonations(silent) {
         var el = document.getElementById('donationList');
@@ -4886,7 +5481,7 @@ function managementScript(): string {
       document.getElementById('refreshBtn').addEventListener('click', async function () {
         var ico = document.getElementById('refreshIcon');
         ico.classList.add('spin-ico');
-        await Promise.all([loadProducts(), loadLicenses(true), loadDonations(true)]);
+        await Promise.all([loadProducts(), loadLicenses(true), loadOrdersAndFulfillments(true), loadDonations(true)]);
         ico.classList.remove('spin-ico');
         showToast('已同步最新数据');
       });

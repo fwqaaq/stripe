@@ -783,6 +783,22 @@ describe('Stripe Billing Platform v2', () => {
     assert.ok(adminMgmtHtml.includes('issueExpiryBar'))
     assert.ok(adminMgmtHtml.includes('issueExpiresHint'))
     assert.ok(adminMgmtHtml.includes('applyDefaultIssueExpiry'))
+    // Phase H3: 3-segment kind control, digital fulfillment config, one-time secret dialog, and Orders & Fulfillments tab
+    assert.ok(adminMgmtHtml.includes('data-kind="license"'))
+    assert.ok(adminMgmtHtml.includes('data-kind="digital"'))
+    assert.ok(adminMgmtHtml.includes('data-kind="donation"'))
+    assert.ok(adminMgmtHtml.includes('data-tab="orders"'))
+    assert.ok(adminMgmtHtml.includes('id="view-orders"'))
+    assert.ok(adminMgmtHtml.includes('id="digitalFulfillmentPanel"'))
+    assert.ok(adminMgmtHtml.includes('id="prodSendBuyerEmail"'))
+    assert.ok(adminMgmtHtml.includes('id="prodFulfillmentWebhookUrl"'))
+    assert.ok(adminMgmtHtml.includes('id="prodFulfillmentRedirectUrl"'))
+    assert.ok(adminMgmtHtml.includes('id="fulfillmentSecretBtn"'))
+    assert.ok(adminMgmtHtml.includes('id="fulfillmentSecretDialog"'))
+    assert.ok(adminMgmtHtml.includes('仅显示一次'))
+    assert.ok(adminMgmtHtml.includes('digital-monthly'))
+    assert.ok(adminMgmtHtml.includes('id="orderList"'))
+    assert.ok(adminMgmtHtml.includes('id="fulfillmentDeliveryList"'))
     assertValidInlineScripts(adminMgmtHtml, 'admin management')
   })
 
@@ -2343,5 +2359,115 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
     })
     assert.equal(portalSubmit.status, 303)
     assert.match(portalSubmit.headers.get('location') ?? '', /^https:\/\/billing\.stripe\.test\/session\//)
+  })
+})
+
+describe('Phase H3: Admin Console UI & Fulfillments List', () => {
+  const h3MasterKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+  it('lists and filters fulfillment deliveries via GET /admin/api/fulfillments with admin auth', async () => {
+    let downstreamStatus = 503
+    const h = createHarness({
+      masterKey: h3MasterKey,
+      fetchImpl: async () => new Response(downstreamStatus === 200 ? 'ok' : 'down', { status: downstreamStatus }),
+    })
+    const adminHeaders = { 'X-Admin-Secret': 'super-admin-secret', 'Content-Type': 'application/json' }
+
+    // Unauthenticated request -> 403
+    const unauth = await h.req('/admin/api/fulfillments')
+    assert.equal(unauth.status, 403)
+
+    // Invalid status filter -> 400
+    const badFilter = await h.req('/admin/api/fulfillments?status=unknown', { headers: adminHeaders })
+    assert.equal(badFilter.status, 400)
+
+    // Create two digital products and generate fulfillment deliveries (1 failed, 1 delivered)
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'dig-alpha',
+        name: 'Digital Alpha',
+        kind: 'digital',
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      }),
+    })
+    await h.req('/admin/api/products/dig-alpha/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'dig-beta',
+        name: 'Digital Beta',
+        kind: 'digital',
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      }),
+    })
+    await h.req('/admin/api/products/dig-beta/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+
+    // Trigger failed delivery for dig-alpha (503 mock)
+    h.checkoutSessions.set('cs_ful_a', {
+      id: 'cs_ful_a',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'a@example.com' },
+      payment_intent: 'pi_ful_a',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      metadata: { product_id: 'dig-alpha', plan_code: 'digital-once', plan_name: 'Once', external_item_id: 'item-a' },
+    })
+    h.setNextEvent({ id: 'evt_ful_a', type: 'checkout.session.completed', data: { object: h.checkoutSessions.get('cs_ful_a') } })
+    const whA = await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(whA.status, 502)
+
+    // Switch mock to 200 and trigger delivered delivery for dig-beta
+    downstreamStatus = 200
+    h.checkoutSessions.set('cs_ful_b', {
+      id: 'cs_ful_b',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'b@example.com' },
+      payment_intent: 'pi_ful_b',
+      amount_subtotal: 2000,
+      amount_total: 2000,
+      currency: 'usd',
+      metadata: { product_id: 'dig-beta', plan_code: 'digital-once', plan_name: 'Once', external_item_id: 'item-b' },
+    })
+    h.setNextEvent({ id: 'evt_ful_b', type: 'checkout.session.completed', data: { object: h.checkoutSessions.get('cs_ful_b') } })
+    const whB = await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(whB.status, 200)
+
+    // List all deliveries
+    const allRes = await h.req('/admin/api/fulfillments', { headers: adminHeaders })
+    assert.equal(allRes.status, 200)
+    const allJson = (await allRes.json()) as {
+      deliveries: Array<{ event_id: string; order_id: string; product_id: string; status: string; target_url: string; attempt_count: number }>
+      count: number
+    }
+    assert.equal(allJson.count, 2)
+    assert.equal(allJson.deliveries.length, 2)
+
+    // Filter by status=failed
+    const failedRes = await h.req('/admin/api/fulfillments?status=failed', { headers: adminHeaders })
+    assert.equal(failedRes.status, 200)
+    const failedJson = (await failedRes.json()) as typeof allJson
+    assert.equal(failedJson.count, 1)
+    assert.equal(failedJson.deliveries[0].product_id, 'dig-alpha')
+    assert.equal(failedJson.deliveries[0].status, 'failed')
+    assert.equal(failedJson.deliveries[0].target_url, 'https://shopanything.fwqaaq.com/api/billing/webhook')
+    assert.ok(failedJson.deliveries[0].attempt_count >= 1)
+
+    // Filter by productId & orderId
+    const orderIdBeta = allJson.deliveries.find((d) => d.product_id === 'dig-beta')!.order_id
+    const byOrderRes = await h.req(
+      `/admin/api/fulfillments?productId=dig-beta&orderId=${encodeURIComponent(orderIdBeta)}&limit=1`,
+      { headers: adminHeaders },
+    )
+    assert.equal(byOrderRes.status, 200)
+    const byOrderJson = (await byOrderRes.json()) as typeof allJson
+    assert.equal(byOrderJson.count, 1)
+    assert.equal(byOrderJson.deliveries[0].status, 'delivered')
+    assert.equal(byOrderJson.deliveries[0].order_id, orderIdBeta)
   })
 })

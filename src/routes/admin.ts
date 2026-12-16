@@ -1069,6 +1069,24 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     return c.json({ orders: enriched, count: enriched.length })
   })
 
+  router.get('/admin/api/fulfillments', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const statusParam = c.req.query('status')?.trim()
+    if (statusParam && !VALID_FULFILLMENT_DELIVERY_STATUSES.has(statusParam as FulfillmentDeliveryStatus)) {
+      return c.json({ error: 'Invalid status filter.' }, 400)
+    }
+
+    const deliveries = await listFulfillmentDeliveries(c.env.DB, {
+      orderId: c.req.query('orderId')?.trim() || undefined,
+      productId: c.req.query('productId')?.trim() || undefined,
+      status: (statusParam as FulfillmentDeliveryStatus | undefined) || undefined,
+      limit: parseLimit(c.req.query('limit')),
+    })
+    return c.json({ deliveries, count: deliveries.length })
+  })
+
   router.post('/admin/api/fulfillments/:eventId/retry', async (c) => {
     const denied = await requireAdmin(c)
     if (denied) return denied
