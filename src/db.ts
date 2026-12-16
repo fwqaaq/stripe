@@ -40,6 +40,13 @@ export async function listProducts(db: D1Database): Promise<Product[]> {
   return results
 }
 
+export async function listProductsWithFulfillmentSecret(db: D1Database): Promise<Product[]> {
+  const { results } = await db
+    .prepare('SELECT * FROM products WHERE fulfillment_secret_enc IS NOT NULL ORDER BY created_at DESC')
+    .all<Product>()
+  return results
+}
+
 export async function createProduct(db: D1Database, input: CreateProductInput): Promise<void> {
   await db
     .prepare(
@@ -610,6 +617,19 @@ export async function getOrderBySubId(db: D1Database, stripeSubId: string): Prom
     .first<Order>()
 }
 
+export async function getLatestSubscriptionOrderByEmail(
+  db: D1Database,
+  productId: string,
+  email: string,
+): Promise<Order | null> {
+  return db
+    .prepare(
+      "SELECT * FROM orders WHERE product_id = ? AND email = ? AND mode = 'subscription' AND stripe_customer_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(productId, email.trim().toLowerCase())
+    .first<Order>()
+}
+
 export async function insertOrderIdempotent(
   db: D1Database,
   order: NewOrder,
@@ -735,6 +755,10 @@ export async function updateOrderStatus(
     currentPeriodEnd?: string | null
     cancelAtPeriodEnd?: 0 | 1
     fulfilledAt?: string | null
+    licenseKey?: string | null
+    planId?: string | null
+    planCode?: string
+    entitlements?: string[]
   },
 ): Promise<number> {
   const fields: string[] = []
@@ -764,6 +788,22 @@ export async function updateOrderStatus(
     fields.push('fulfilled_at = ?')
     values.push(patch.fulfilledAt)
   }
+  if (patch.licenseKey !== undefined) {
+    fields.push('license_key = ?')
+    values.push(patch.licenseKey)
+  }
+  if (patch.planId !== undefined) {
+    fields.push('plan_id = ?')
+    values.push(patch.planId)
+  }
+  if (patch.planCode !== undefined) {
+    fields.push('plan_code = ?')
+    values.push(patch.planCode)
+  }
+  if (patch.entitlements !== undefined) {
+    fields.push('entitlements = ?')
+    values.push(JSON.stringify(patch.entitlements))
+  }
 
   if (fields.length === 0) return 0
   fields.push("updated_at = datetime('now')")
@@ -771,6 +811,14 @@ export async function updateOrderStatus(
   const sql = `UPDATE orders SET ${fields.join(', ')} WHERE id = ?`
   const result = await db.prepare(sql).bind(...values, orderId).run()
   return result.meta.changes
+}
+
+export async function updateOrderLicenseKey(
+  db: D1Database,
+  orderId: string,
+  licenseKey: string,
+): Promise<number> {
+  return updateOrderStatus(db, orderId, { licenseKey })
 }
 
 export async function updateOrderFulfillmentStatus(
@@ -811,6 +859,9 @@ export async function updateOrderStatusBySubId(
     status?: OrderStatus
     currentPeriodEnd?: string | null
     cancelAtPeriodEnd?: 0 | 1
+    planId?: string | null
+    planCode?: string
+    entitlements?: string[]
   },
 ): Promise<number> {
   const fields: string[] = []
@@ -827,6 +878,18 @@ export async function updateOrderStatusBySubId(
   if (patch.cancelAtPeriodEnd !== undefined) {
     fields.push('cancel_at_period_end = ?')
     values.push(patch.cancelAtPeriodEnd)
+  }
+  if (patch.planId !== undefined) {
+    fields.push('plan_id = ?')
+    values.push(patch.planId)
+  }
+  if (patch.planCode !== undefined) {
+    fields.push('plan_code = ?')
+    values.push(patch.planCode)
+  }
+  if (patch.entitlements !== undefined) {
+    fields.push('entitlements = ?')
+    values.push(JSON.stringify(patch.entitlements))
   }
 
   if (fields.length === 0) return 0

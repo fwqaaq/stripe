@@ -1,5 +1,5 @@
-import type { Plan, Product, ProductKind } from './types.ts'
-import { formatPlanPrice } from './services/pricing.ts'
+import type { Order, Plan, Product, ProductKind } from './types.ts'
+import { formatMoney, formatPlanPrice } from './services/pricing.ts'
 import { escapeHtml, parseEntitlements } from './services/security.ts'
 
 const FAVICON_DATA_URI =
@@ -617,6 +617,8 @@ function trustFooter(extraHtml = ''): string {
 
 export function landingPage(product: Product, plans: Plan[], baseUrl: string): string {
   const isDonation = product.kind === 'donation'
+  const isDigital = product.kind === 'digital'
+  const isLicense = product.kind === 'license'
   const cleanBase = baseUrl.replace(/\/+$/, '')
   const encodedId = encodeURIComponent(product.id)
 
@@ -648,7 +650,7 @@ export function landingPage(product: Product, plans: Plan[], baseUrl: string): s
 
             const features = [
               ...entitlements,
-              ...(effectiveMax && !isDonation
+              ...(isLicense && effectiveMax
                 ? [`Up to ${effectiveMax} ${effectiveMax === 1 ? 'device' : 'devices'}`]
                 : []),
             ]
@@ -684,22 +686,31 @@ export function landingPage(product: Product, plans: Plan[], baseUrl: string): s
           .join('')}</div>`
       : `<div class="empty-box">No active plans are configured for this product yet.</div>`
 
+  const hasSubPlan = plans.some((p) => p.mode === 'subscription')
   const links = isDonation
     ? [
         `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/privacy`)}">Privacy</a>`,
         `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/support`)}">Support</a>`,
       ]
-    : [
-        `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/resend-key`)}">Resend Key</a>`,
-        `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/portal`)}">Manage Billing</a>`,
-        `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/privacy`)}">Privacy</a>`,
-        `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/support`)}">Support</a>`,
-      ]
+    : isDigital
+      ? [
+          ...(hasSubPlan ? [`<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/portal`)}">Manage Billing</a>`] : []),
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/privacy`)}">Privacy</a>`,
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/support`)}">Support</a>`,
+        ]
+      : [
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/resend-key`)}">Resend Key</a>`,
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/portal`)}">Manage Billing</a>`,
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/privacy`)}">Privacy</a>`,
+          `<a href="${escapeHtml(`${cleanBase}/p/${encodedId}/support`)}">Support</a>`,
+        ]
 
   const heading = isDonation ? `Support ${product.name}` : product.name
   const intro = isDonation
     ? 'Choose a tier below to support ongoing independent development.'
-    : 'Choose a plan below for instant license delivery and effortless activation.'
+    : isDigital
+      ? 'Choose an option below for instant checkout and automatic order fulfillment.'
+      : 'Choose a plan below for instant license delivery and effortless activation.'
 
   return pageShell(
     heading,
@@ -837,6 +848,56 @@ export function donationSuccessPage(
   )
 }
 
+export function digitalSuccessPage(params: {
+  order: Order
+  productName: string
+  planName: string
+  redirectUrl: string | null
+  portalUrl: string | null
+  backUrl?: string
+}): string {
+  const safeProduct = escapeHtml(params.productName)
+  const safePlan = escapeHtml(params.planName)
+  const safeOrderId = escapeHtml(params.order.id)
+  const safeEmail = escapeHtml(params.order.email)
+  const safeItemName = params.order.external_item_name ? escapeHtml(params.order.external_item_name) : null
+  const amountFormatted =
+    params.order.amount_total !== null && params.order.currency
+      ? formatMoney(params.order.amount_total, params.order.currency)
+      : null
+
+  const redirectBtn = params.redirectUrl
+    ? `<div class="btn-row" style="margin-top:20px"><a class="btn btn-primary btn-bib" href="${escapeHtml(params.redirectUrl)}"><span>Continue to ${safeProduct}</span><span class="bib-orb">${ICONS.arrowUpRight}</span></a></div>`
+    : ''
+
+  const footerLinks = [
+    params.portalUrl ? `<a href="${escapeHtml(params.portalUrl)}">Manage subscription</a>` : '',
+    params.backUrl ? `<a href="${escapeHtml(params.backUrl)}">Back to ${safeProduct}</a>` : '',
+  ].filter(Boolean)
+
+  return pageShell(
+    `Order Confirmed - ${params.productName}`,
+    `<div class="hero">
+      <div class="emblem-wrap">
+        <span class="emblem-ring" aria-hidden="true"></span>
+        <div class="emblem green">${ICONS.checkAnimated}</div>
+      </div>
+      <h1>Order Confirmed</h1>
+      <p class="lead">Your <strong>${safeProduct}</strong> (${safePlan}) order is complete. No license key is required.</p>
+    </div>
+    <div class="key-vault" style="cursor:default">
+      <code class="key-code">${safeOrderId}</code>
+      <span class="key-hint">Order ID${safeItemName ? ` &middot; ${safeItemName}` : ''}${params.order.quantity > 1 ? ` &middot; Qty ${params.order.quantity}` : ''}${amountFormatted ? ` &middot; ${escapeHtml(amountFormatted)}` : ''}</span>
+    </div>
+    ${redirectBtn}
+    ${trustFooter(
+      `<div>A confirmation email has been sent to <strong>${safeEmail}</strong>.</div>${
+        footerLinks.length ? `<nav class="footer-links">${footerLinks.join('')}</nav>` : ''
+      }`,
+    )}`,
+  )
+}
+
 export function pendingPage(params: {
   productName: string
   kind: ProductKind
@@ -847,7 +908,13 @@ export function pendingPage(params: {
   const msg =
     params.kind === 'donation'
       ? 'Confirming your contribution with Stripe...'
-      : 'Confirming your payment and issuing your license key...'
+      : params.kind === 'digital'
+        ? 'Confirming your payment and finalizing your order...'
+        : 'Confirming your payment and issuing your license key...'
+  const timeoutHint =
+    params.kind === 'license'
+      ? 'Your receipt and license key will arrive by email shortly, or tap below to check again.'
+      : 'Your receipt will arrive by email shortly, or tap below to check again.'
 
   const pollScript =
     params.sessionId && params.statusEndpoint
@@ -873,7 +940,7 @@ export function pendingPage(params: {
                 setTimeout(poll, 2000);
               } else {
                 if (statusText) statusText.textContent = 'Taking slightly longer than usual';
-                if (hint) hint.textContent = 'Your receipt and license key will arrive by email shortly, or tap below to check again.';
+                if (hint) hint.textContent = ${JSON.stringify(timeoutHint)};
                 if (retryRow) retryRow.hidden = false;
               }
             })
@@ -1020,16 +1087,88 @@ export function donationNoLicensePage(
   )
 }
 
+export function digitalNoLicensePage(
+  productName: string,
+  supportEmail: string,
+  backUrl?: string,
+  options?: { portalUrl?: string | null },
+): string {
+  return pageShell(
+    `${productName} - No License Key`,
+    `${backLinkHtml(backUrl, `Back to ${productName}`)}
+    <div class="hero">
+      <div class="emblem-wrap"><div class="emblem">${ICONS.spark}</div></div>
+      <h1>${escapeHtml(productName)}</h1>
+      <p class="lead">Digital orders for this product are fulfilled directly and do not use license keys. Please check your purchase confirmation email or return to the product site.</p>
+    </div>
+    ${options?.portalUrl ? `<div class="btn-row" style="margin-top:20px"><a class="btn btn-secondary btn-bib" href="${escapeHtml(options.portalUrl)}"><span>Manage Billing</span><span class="bib-orb">${ICONS.arrowRight}</span></a></div>` : ''}
+    ${trustFooter(`<div>Need help? <a href="mailto:${escapeHtml(supportEmail)}">${escapeHtml(supportEmail)}</a></div>`)}`,
+  )
+}
+
+export function digitalPortalFormPage(options: {
+  productName: string
+  error?: string | null
+  backUrl?: string
+}): string {
+  return pageShell(
+    `Manage Billing - ${options.productName}`,
+    `${backLinkHtml(options.backUrl, `Back to ${options.productName}`)}
+    <div class="hero">
+      <div class="emblem-wrap"><div class="emblem">${ICONS.card}</div></div>
+      <h1>Manage Billing</h1>
+      <p class="lead">Enter your <strong>${escapeHtml(options.productName)}</strong> purchase email and Order ID to manage your subscription, payment method, or invoices.</p>
+    </div>
+    ${options.error ? `<div class="alert" role="alert">${ICONS.alert}<span>${escapeHtml(options.error)}</span></div>` : ''}
+    <form class="form-box" method="POST" onsubmit="var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;var s=b.querySelector('span');if(s)s.textContent='Opening Portal...';}">
+      <label class="field-label" for="portalEmail">Purchase Email</label>
+      <div class="input-wrap">
+        <span class="input-ico">${ICONS.mail}</span>
+        <input class="input" id="portalEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+      </div>
+      <label class="field-label" for="portalOrderId">Order ID</label>
+      <div class="input-wrap">
+        <span class="input-ico">${ICONS.card}</span>
+        <input class="input mono" id="portalOrderId" name="orderId" type="text" autocomplete="off" spellcheck="false" placeholder="ord_..." required>
+      </div>
+      <button type="submit" class="btn btn-primary btn-bib full">
+        <span>Open Billing Portal</span>
+        <span class="bib-orb">${ICONS.arrowRight}</span>
+      </button>
+    </form>
+    ${trustFooter()}`,
+  )
+}
+
+export function digitalNoPortalPage(
+  productName: string,
+  supportEmail: string,
+  backUrl?: string,
+): string {
+  return pageShell(
+    `${productName} - One-Time Purchases Only`,
+    `${backLinkHtml(backUrl, `Back to ${productName}`)}
+    <div class="hero">
+      <div class="emblem-wrap"><div class="emblem">${ICONS.card}</div></div>
+      <h1>${escapeHtml(productName)}</h1>
+      <p class="lead">This product only offers one-time digital purchases and does not have recurring subscriptions to manage in the billing portal.</p>
+    </div>
+    ${trustFooter(`<div>Need help with an order? <a href="mailto:${escapeHtml(supportEmail)}">${escapeHtml(supportEmail)}</a></div>`)}`,
+  )
+}
+
 export function privacyPage(
   product: Product | null,
   supportEmail: string,
   backUrl?: string,
 ): string {
   const name = product?.name ?? 'This Service'
-  const isDonation = product?.kind === 'donation'
-  const text = isDonation
-    ? 'Payment processing is handled securely by Stripe. We store only your email address, contribution status, and Stripe identifiers to send receipts and manage recurring support.'
-    : 'Payment processing is handled securely by Stripe. We store only your email address, generated license key, plan entitlements, optional device activation IDs, and Stripe billing identifiers to validate access and deliver support.'
+  const text =
+    product?.kind === 'donation'
+      ? 'Payment processing is handled securely by Stripe. We store only your email address, contribution status, and Stripe identifiers to send receipts and manage recurring support.'
+      : product?.kind === 'digital'
+        ? 'Payment processing is handled securely by Stripe. We store only your email address, order details, and Stripe billing identifiers to fulfill orders, verify status, and provide support.'
+        : 'Payment processing is handled securely by Stripe. We store only your email address, generated license key, plan entitlements, optional device activation IDs, and Stripe billing identifiers to validate access and deliver support.'
 
   return pageShell(
     `Privacy Policy - ${name}`,

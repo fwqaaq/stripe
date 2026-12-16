@@ -8,6 +8,7 @@ import {
   deactivatePlan,
   deactivateProduct,
   deleteActivationById,
+  getFulfillmentDelivery,
   getLicenseByKeyGlobal,
   getPlanByCode,
   getPlanById,
@@ -15,7 +16,9 @@ import {
   insertLicense,
   listActivationsByLicense,
   listDonations,
+  listFulfillmentDeliveries,
   listLicenses,
+  listOrders,
   listPlansByProduct,
   listProducts,
   updateLicenseStatusByKey,
@@ -23,6 +26,7 @@ import {
   updateProduct,
 } from '../db.ts'
 import { clearAdminSession, isAdminRequest, setAdminSession } from '../services/admin-auth.ts'
+import { deliverFulfillmentByEventId } from '../services/fulfillment.ts'
 import { generateKey } from '../services/license-keys.ts'
 import {
   computeDefaultLicenseExpiresAt,
@@ -34,6 +38,7 @@ import {
 } from '../services/pricing.ts'
 import {
   checkRateLimit,
+  encryptProjectSecret,
   getClientIp,
   isValidSlug,
   normalizeMaxActivations,
@@ -42,17 +47,57 @@ import {
   parseEntitlements,
   timingSafeEqual,
   validateActivationTemplate,
+  validateFulfillmentRedirectUrl,
+  validateFulfillmentWebhookUrl,
 } from '../services/security.ts'
 import {
   createStripePriceForPlan,
   mkStripe,
   retrieveStripePriceMetadata,
 } from '../services/stripe.ts'
-import type { AppEnv, BillingInterval, CheckoutMode, Plan, ProductKind } from '../types.ts'
+import type {
+  AppEnv,
+  BillingInterval,
+  CheckoutMode,
+  FulfillmentDeliveryStatus,
+  Order,
+  OrderStatus,
+  Plan,
+  Product,
+  ProductKind,
+} from '../types.ts'
 import type { RouteDeps } from './v1.ts'
 
+const VALID_ORDER_STATUSES = new Set<OrderStatus>([
+  'paid',
+  'past_due',
+  'partially_refunded',
+  'refunded',
+  'disputed',
+  'expired',
+])
+const VALID_FULFILLMENT_DELIVERY_STATUSES = new Set<FulfillmentDeliveryStatus>([
+  'pending',
+  'delivered',
+  'failed',
+])
+
 function parseProductKind(value: unknown): ProductKind | null {
-  return value === 'license' || value === 'donation' ? value : null
+  return value === 'license' || value === 'digital' || value === 'donation' ? value : null
+}
+
+function parseBinaryFlag(value: unknown): 0 | 1 | 'invalid' {
+  if (value === true || value === 1 || value === '1') return 1
+  if (value === false || value === 0 || value === '0') return 0
+  return 'invalid'
+}
+
+function serializeProduct(product: Product) {
+  const { fulfillment_secret_enc, ...rest } = product
+  return {
+    ...rest,
+    has_fulfillment_secret: Boolean(fulfillment_secret_enc),
+  }
 }
 
 function parseCheckoutMode(value: unknown): CheckoutMode | null {
@@ -129,7 +174,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const products = await listProducts(c.env.DB)
     const enriched = await Promise.all(
       products.map(async (product) => ({
-        ...product,
+        ...serializeProduct(product),
         plans: (await listPlansByProduct(c.env.DB, product.id)).map(serializePlan),
       })),
     )
@@ -143,7 +188,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getProduct(c.env.DB, c.req.param('id'))
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const plans = await listPlansByProduct(c.env.DB, product.id)
-    return c.json({ ...product, plans: plans.map(serializePlan) })
+    return c.json({ ...serializeProduct(product), plans: plans.map(serializePlan) })
   })
 
   router.post('/admin/api/products', async (c) => {
@@ -160,6 +205,9 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       support_email?: string | null
       max_activations?: number | string | null
       activation_redirect_template?: string | null
+      send_buyer_email?: boolean | number | string
+      fulfillment_webhook_url?: string | null
+      fulfillment_redirect_url?: string | null
     }>()
 
     const id = body.id?.trim().toLowerCase() ?? ''
@@ -170,7 +218,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (!name) return c.json({ error: 'name is required.' }, 400)
 
     const kind = parseProductKind(body.kind ?? 'license')
-    if (!kind) return c.json({ error: 'kind must be either license or donation.' }, 400)
+    if (!kind) return c.json({ error: 'kind must be license, digital, or donation.' }, 400)
 
     const maxActivations = normalizeMaxActivations(body.max_activations)
     if (maxActivations === 'invalid') {
@@ -184,6 +232,39 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
         return c.json({ error: 'activation_redirect_template must be a valid safe URL template.' }, 400)
       }
       redirectTemplate = validated
+    }
+
+    let sendBuyerEmail: 0 | 1 = 1
+    if (body.send_buyer_email !== undefined) {
+      const parsedFlag = parseBinaryFlag(body.send_buyer_email)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'send_buyer_email must be a boolean or 0/1.' }, 400)
+      }
+      sendBuyerEmail = parsedFlag
+    }
+
+    let fulfillmentWebhookUrl: string | null = null
+    if (typeof body.fulfillment_webhook_url === 'string' && body.fulfillment_webhook_url.trim()) {
+      const validated = validateFulfillmentWebhookUrl(body.fulfillment_webhook_url, {
+        allowLocalhost: deps?.allowLocalhostWebhook,
+      })
+      if (validated === null) {
+        return c.json({ error: 'fulfillment_webhook_url must be a valid safe HTTPS webhook URL.' }, 400)
+      }
+      fulfillmentWebhookUrl = validated
+    } else if (body.fulfillment_webhook_url !== undefined && body.fulfillment_webhook_url !== null && body.fulfillment_webhook_url !== '') {
+      return c.json({ error: 'fulfillment_webhook_url must be a string or null.' }, 400)
+    }
+
+    let fulfillmentRedirectUrl: string | null = null
+    if (typeof body.fulfillment_redirect_url === 'string' && body.fulfillment_redirect_url.trim()) {
+      const validated = validateFulfillmentRedirectUrl(body.fulfillment_redirect_url)
+      if (validated === null) {
+        return c.json({ error: 'fulfillment_redirect_url must be a valid safe URL.' }, 400)
+      }
+      fulfillmentRedirectUrl = validated
+    } else if (body.fulfillment_redirect_url !== undefined && body.fulfillment_redirect_url !== null && body.fulfillment_redirect_url !== '') {
+      return c.json({ error: 'fulfillment_redirect_url must be a string or null.' }, 400)
     }
 
     const originsRaw = Array.isArray(body.allowed_origins)
@@ -204,6 +285,9 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       support_email: body.support_email?.trim() || null,
       max_activations: maxActivations,
       activation_redirect_template: redirectTemplate,
+      send_buyer_email: sendBuyerEmail,
+      fulfillment_webhook_url: fulfillmentWebhookUrl,
+      fulfillment_redirect_url: fulfillmentRedirectUrl,
     })
 
     return c.json({ ok: true, id }, 201)
@@ -229,7 +313,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     }
     if ('kind' in body) {
       const kind = parseProductKind(body.kind)
-      if (!kind) return c.json({ error: 'kind must be either license or donation.' }, 400)
+      if (!kind) return c.json({ error: 'kind must be license, digital, or donation.' }, 400)
       fields.push('kind')
       values.push(kind)
     }
@@ -278,6 +362,58 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
         values.push(null)
       }
     }
+    if ('send_buyer_email' in body) {
+      const parsedFlag = parseBinaryFlag(body.send_buyer_email)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'send_buyer_email must be a boolean or 0/1.' }, 400)
+      }
+      fields.push('send_buyer_email')
+      values.push(parsedFlag)
+    }
+    if ('fulfillment_webhook_url' in body) {
+      if (body.fulfillment_webhook_url === null || body.fulfillment_webhook_url === '') {
+        fields.push('fulfillment_webhook_url')
+        values.push(null)
+      } else if (typeof body.fulfillment_webhook_url === 'string') {
+        const trimmed = body.fulfillment_webhook_url.trim()
+        if (!trimmed) {
+          fields.push('fulfillment_webhook_url')
+          values.push(null)
+        } else {
+          const validated = validateFulfillmentWebhookUrl(trimmed, {
+            allowLocalhost: deps?.allowLocalhostWebhook,
+          })
+          if (validated === null) {
+            return c.json({ error: 'fulfillment_webhook_url must be a valid safe HTTPS webhook URL.' }, 400)
+          }
+          fields.push('fulfillment_webhook_url')
+          values.push(validated)
+        }
+      } else {
+        return c.json({ error: 'fulfillment_webhook_url must be a string or null.' }, 400)
+      }
+    }
+    if ('fulfillment_redirect_url' in body) {
+      if (body.fulfillment_redirect_url === null || body.fulfillment_redirect_url === '') {
+        fields.push('fulfillment_redirect_url')
+        values.push(null)
+      } else if (typeof body.fulfillment_redirect_url === 'string') {
+        const trimmed = body.fulfillment_redirect_url.trim()
+        if (!trimmed) {
+          fields.push('fulfillment_redirect_url')
+          values.push(null)
+        } else {
+          const validated = validateFulfillmentRedirectUrl(trimmed)
+          if (validated === null) {
+            return c.json({ error: 'fulfillment_redirect_url must be a valid safe URL.' }, 400)
+          }
+          fields.push('fulfillment_redirect_url')
+          values.push(validated)
+        }
+      } else {
+        return c.json({ error: 'fulfillment_redirect_url must be a string or null.' }, 400)
+      }
+    }
     if ('active' in body) {
       const active = body.active === 1 || body.active === true || body.active === '1' ? 1 : 0
       fields.push('active')
@@ -288,6 +424,31 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
 
     await updateProduct(c.env.DB, id, fields, values)
     return c.json({ ok: true })
+  })
+
+  router.post('/admin/api/products/:id/fulfillment-secret', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const id = c.req.param('id')
+    const product = await getProduct(c.env.DB, id)
+    if (!product) return c.json({ error: 'Product not found.' }, 404)
+
+    const masterKey = c.env.FULFILLMENT_MASTER_KEY?.trim()
+    if (!masterKey) {
+      return c.json(
+        { error: 'FULFILLMENT_MASTER_KEY is not configured.', code: 'MISSING_MASTER_KEY' },
+        500,
+      )
+    }
+
+    const randomBytes = crypto.getRandomValues(new Uint8Array(24))
+    const secretHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    const secret = `whsec_v2_${secretHex}`
+    const encrypted = await encryptProjectSecret(secret, masterKey)
+
+    await updateProduct(c.env.DB, id, ['fulfillment_secret_enc'], [encrypted])
+    return c.json({ ok: true, productId: id, secret })
   })
 
   router.delete('/admin/api/products/:id', async (c) => {
@@ -779,7 +940,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getProduct(c.env.DB, productId)
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     if (product.kind !== 'license') {
-      return c.json({ error: 'Donation products do not issue license keys.' }, 400)
+      return c.json({ error: 'Only license products can issue license keys.', code: 'NOT_A_LICENSE_PRODUCT' }, 400)
     }
 
     const plans = await listPlansByProduct(c.env.DB, productId)
@@ -870,6 +1031,68 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const changes = await deleteActivationById(c.env.DB, c.req.param('id'))
     if (!changes) return c.json({ error: 'Activation not found.' }, 404)
     return c.json({ ok: true })
+  })
+
+  // ── Orders & Fulfillments ──────────────────────────────────────────────────
+
+  router.get('/admin/api/orders', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const statusParam = c.req.query('status')?.trim()
+    if (statusParam && !VALID_ORDER_STATUSES.has(statusParam as OrderStatus)) {
+      return c.json({ error: 'Invalid status filter.' }, 400)
+    }
+    const fulfillmentStatusParam = c.req.query('fulfillmentStatus')?.trim()
+    if (
+      fulfillmentStatusParam &&
+      fulfillmentStatusParam !== 'not_applicable' &&
+      !VALID_FULFILLMENT_DELIVERY_STATUSES.has(fulfillmentStatusParam as FulfillmentDeliveryStatus)
+    ) {
+      return c.json({ error: 'Invalid fulfillmentStatus filter.' }, 400)
+    }
+
+    const orders = await listOrders(c.env.DB, {
+      productId: c.req.query('productId')?.trim() || undefined,
+      email: c.req.query('email')?.trim() || undefined,
+      status: (statusParam as OrderStatus | undefined) || undefined,
+      fulfillmentStatus:
+        (fulfillmentStatusParam as Order['fulfillment_status'] | undefined) || undefined,
+      limit: parseLimit(c.req.query('limit')),
+    })
+    const enriched = await Promise.all(
+      orders.map(async (order) => ({
+        ...order,
+        deliveries: await listFulfillmentDeliveries(c.env.DB, { orderId: order.id, limit: 10 }),
+      })),
+    )
+    return c.json({ orders: enriched, count: enriched.length })
+  })
+
+  router.post('/admin/api/fulfillments/:eventId/retry', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const eventId = c.req.param('eventId').trim()
+    const delivery = await getFulfillmentDelivery(c.env.DB, eventId)
+    if (!delivery) return c.json({ error: 'Fulfillment delivery not found.' }, 404)
+
+    const product = await getProduct(c.env.DB, delivery.product_id)
+    if (!product) return c.json({ error: 'Product not found.' }, 404)
+
+    const result = await deliverFulfillmentByEventId(c.env.DB, {
+      eventId,
+      product,
+      masterKey: c.env.FULFILLMENT_MASTER_KEY,
+      fetchImpl: deps?.fetchImpl,
+      allowLocalhost: deps?.allowLocalhostWebhook,
+      nowSec: Math.floor(nowFn().getTime() / 1000),
+    })
+
+    return c.json({
+      ok: result.status === 'delivered' || result.status === 'already_delivered',
+      result,
+    })
   })
 
   // ── Donations ──────────────────────────────────────────────────────────────

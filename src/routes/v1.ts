@@ -3,18 +3,25 @@ import type { Context } from 'hono'
 import {
   getActiveProduct,
   getLicenseByKey,
+  getOrderBySession,
   getPlanByCode,
+  getPlanById,
   listPlansByProduct,
+  listProductsWithFulfillmentSecret,
 } from '../db.ts'
 import { activateLicense, deactivateLicense, verifyLicense } from '../services/license-service.ts'
+import { buildFulfillmentOrderPayload, type FetchLike } from '../services/fulfillment.ts'
 import { formatPlanPrice } from '../services/pricing.ts'
 import {
   checkRateLimit,
+  decryptProjectSecret,
   getClientIp,
   parseAllowedOrigins,
   parseEntitlements,
   renderActivationUrl,
+  renderFulfillmentRedirectUrl,
   validateRedirectUrl,
+  verifyBearerSecret,
 } from '../services/security.ts'
 import {
   fulfillCheckoutSession,
@@ -28,7 +35,19 @@ export type RouteDeps = {
   createStripe?: StripeFactory
   emailSender?: EmailSender
   now?: () => Date
+  fetchImpl?: FetchLike
+  allowLocalhostWebhook?: boolean
 }
+
+const RESERVED_CHECKOUT_METADATA_KEYS = new Set([
+  'product_id',
+  'product_kind',
+  'plan_id',
+  'plan_code',
+  'plan_name',
+  'external_item_id',
+  'external_item_name',
+])
 
 function serializePublicPlan(plan: Plan) {
   return {
@@ -88,8 +107,77 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       clientReferenceId?: string
       successUrl?: string
       cancelUrl?: string
+      externalItemId?: unknown
+      externalItemName?: unknown
+      quantity?: unknown
+      allowPromotionCodes?: unknown
+      metadata?: unknown
     },
   ) {
+    let externalItemId: string | undefined
+    if (params.externalItemId !== undefined && params.externalItemId !== null) {
+      if (typeof params.externalItemId !== 'string') {
+        return { ok: false as const, status: 400 as const, error: 'externalItemId must be a string.', code: 'INVALID_PARAMETERS' }
+      }
+      const trimmed = params.externalItemId.trim()
+      if (trimmed.length > 128) {
+        return { ok: false as const, status: 400 as const, error: 'externalItemId must be at most 128 characters.', code: 'INVALID_PARAMETERS' }
+      }
+      if (trimmed) externalItemId = trimmed
+    }
+
+    let externalItemName: string | undefined
+    if (params.externalItemName !== undefined && params.externalItemName !== null) {
+      if (typeof params.externalItemName !== 'string') {
+        return { ok: false as const, status: 400 as const, error: 'externalItemName must be a string.', code: 'INVALID_PARAMETERS' }
+      }
+      const trimmed = params.externalItemName.trim()
+      if (trimmed.length > 200) {
+        return { ok: false as const, status: 400 as const, error: 'externalItemName must be at most 200 characters.', code: 'INVALID_PARAMETERS' }
+      }
+      if (trimmed) externalItemName = trimmed
+    }
+
+    let quantity = 1
+    if (params.quantity !== undefined && params.quantity !== null) {
+      if (typeof params.quantity !== 'number' || !Number.isInteger(params.quantity) || params.quantity < 1 || params.quantity > 99) {
+        return { ok: false as const, status: 400 as const, error: 'quantity must be an integer between 1 and 99.', code: 'INVALID_PARAMETERS' }
+      }
+      quantity = params.quantity
+    }
+
+    let allowPromotionCodes: boolean | undefined
+    if (params.allowPromotionCodes !== undefined && params.allowPromotionCodes !== null) {
+      if (typeof params.allowPromotionCodes !== 'boolean') {
+        return { ok: false as const, status: 400 as const, error: 'allowPromotionCodes must be a boolean.', code: 'INVALID_PARAMETERS' }
+      }
+      allowPromotionCodes = params.allowPromotionCodes
+    }
+
+    const customMetadata: Record<string, string> = {}
+    if (params.metadata !== undefined && params.metadata !== null) {
+      if (typeof params.metadata !== 'object' || Array.isArray(params.metadata)) {
+        return { ok: false as const, status: 400 as const, error: 'metadata must be a plain string key-value object.', code: 'INVALID_PARAMETERS' }
+      }
+      const entries = Object.entries(params.metadata as Record<string, unknown>)
+      if (entries.length > 40) {
+        return { ok: false as const, status: 400 as const, error: 'metadata supports at most 40 custom keys.', code: 'INVALID_PARAMETERS' }
+      }
+      for (const [rawKey, rawValue] of entries) {
+        const key = rawKey.trim()
+        if (!key || key.length > 40) {
+          return { ok: false as const, status: 400 as const, error: 'metadata keys must be 1 to 40 characters.', code: 'INVALID_PARAMETERS' }
+        }
+        if (RESERVED_CHECKOUT_METADATA_KEYS.has(key)) {
+          return { ok: false as const, status: 400 as const, error: `metadata key '${key}' is reserved.`, code: 'RESERVED_METADATA_KEY' }
+        }
+        if (typeof rawValue !== 'string' || rawValue.length > 500) {
+          return { ok: false as const, status: 400 as const, error: `metadata['${key}'] must be a string up to 500 characters.`, code: 'INVALID_PARAMETERS' }
+        }
+        customMetadata[key] = rawValue
+      }
+    }
+
     const product = await getActiveProduct(c.env.DB, params.productId)
     if (!product) {
       return { ok: false as const, status: 404 as const, error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }
@@ -137,21 +225,44 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       cancelUrl = validated
     }
 
+    const sessionMetadata: Record<string, string> = {
+      ...customMetadata,
+      product_id: product.id,
+      product_kind: product.kind,
+      plan_id: plan.id,
+      plan_code: plan.code,
+      plan_name: plan.name,
+      quantity: String(quantity),
+    }
+    if (externalItemId) sessionMetadata.external_item_id = externalItemId
+    if (externalItemName) sessionMetadata.external_item_name = externalItemName
+
     const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
     const session = await stripe.checkout.sessions.create({
-      line_items: [{ price: plan.stripe_price_id, quantity: 1 }],
+      line_items: [{ price: plan.stripe_price_id, quantity }],
       mode: plan.mode,
       success_url: successUrl,
       cancel_url: cancelUrl,
       customer_email: params.customerEmail?.trim() || undefined,
       client_reference_id: params.clientReferenceId?.trim() || undefined,
-      metadata: {
-        product_id: product.id,
-        product_kind: product.kind,
-        plan_id: plan.id,
-        plan_code: plan.code,
-        plan_name: plan.name,
-      },
+      ...(allowPromotionCodes !== undefined ? { allow_promotion_codes: allowPromotionCodes } : {}),
+      ...(externalItemName
+        ? {
+            custom_text: {
+              submit: {
+                message: externalItemName,
+              },
+            },
+            ...(plan.mode === 'payment'
+              ? {
+                  payment_intent_data: {
+                    description: externalItemName,
+                  },
+                }
+              : {}),
+          }
+        : {}),
+      metadata: sessionMetadata,
     })
 
     if (!session.url) {
@@ -202,6 +313,11 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         clientReferenceId?: string
         successUrl?: string
         cancelUrl?: string
+        externalItemId?: unknown
+        externalItemName?: unknown
+        quantity?: unknown
+        allowPromotionCodes?: unknown
+        metadata?: unknown
       }>()
       if (!body.productId?.trim()) {
         return c.json({ error: 'productId is required.', code: 'MISSING_PARAMETERS' }, 400)
@@ -214,6 +330,11 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         clientReferenceId: body.clientReferenceId,
         successUrl: body.successUrl,
         cancelUrl: body.cancelUrl,
+        externalItemId: body.externalItemId,
+        externalItemName: body.externalItemName,
+        quantity: body.quantity,
+        allowPromotionCodes: body.allowPromotionCodes,
+        metadata: body.metadata,
       })
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.json({ sessionId: res.sessionId, url: res.url, planCode: res.planCode }, 201)
@@ -228,11 +349,15 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       const sessionId = c.req.param('sessionId').trim()
       if (!sessionId) return c.json({ status: 'pending' }, 400)
 
+      const waitUntil = safeWaitUntil(c)
       const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
       const session = await stripe.checkout.sessions.retrieve(sessionId)
       const result = await fulfillCheckoutSession(c.env, stripe, session, {
         emailSender,
-        waitUntil: safeWaitUntil(c),
+        waitUntil,
+        fetchImpl: deps?.fetchImpl,
+        allowLocalhost: deps?.allowLocalhostWebhook,
+        nowSec: Math.floor(nowFn().getTime() / 1000),
       })
 
       if (result.status !== 'ready') {
@@ -245,6 +370,26 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
           productId: result.product.id,
           planName: result.planName,
           email: result.donation.email,
+        })
+      }
+      if (result.kind === 'digital') {
+        return c.json({
+          status: 'ready',
+          kind: 'digital',
+          productId: result.product.id,
+          orderId: result.order.id,
+          orderStatus: result.order.status,
+          fulfillmentStatus: result.order.fulfillment_status,
+          planCode: result.order.plan_code,
+          planName: result.planName,
+          email: result.order.email,
+          externalItemId: result.order.external_item_id,
+          externalItemName: result.order.external_item_name,
+          quantity: result.order.quantity,
+          amountSubtotal: result.order.amount_subtotal,
+          amountTotal: result.order.amount_total,
+          currency: result.order.currency,
+          redirectUrl: renderFulfillmentRedirectUrl(result.product.fulfillment_redirect_url, result.order),
         })
       }
 
@@ -261,6 +406,79 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
     } catch (err) {
       console.error('[v1/checkout-sessions/status]', err)
       return c.json({ status: 'pending' })
+    }
+  })
+
+  router.get('/v1/orders/by-session/:sessionId', async (c) => {
+    try {
+      const authHeader = c.req.header('authorization')
+      const masterKey = c.env.FULFILLMENT_MASTER_KEY?.trim()
+      if (!authHeader || !masterKey) {
+        return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+      }
+
+      const candidates = await listProductsWithFulfillmentSecret(c.env.DB)
+      let authedProductId: string | null = null
+      for (const candidate of candidates) {
+        if (!candidate.fulfillment_secret_enc) continue
+        try {
+          const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, masterKey)
+          if (verifyBearerSecret(authHeader, plaintextSecret)) {
+            authedProductId = candidate.id
+          }
+        } catch {
+          // Ignore malformed/unreadable secret entries for non-matching products
+        }
+      }
+      if (!authedProductId) {
+        return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+      }
+
+      const sessionId = c.req.param('sessionId').trim()
+      if (!sessionId) {
+        return c.json({ error: 'sessionId is required.', code: 'MISSING_PARAMETERS' }, 400)
+      }
+
+      let order = await getOrderBySession(c.env.DB, sessionId)
+      let planName: string | null = null
+
+      if (order) {
+        if (order.product_id !== authedProductId) {
+          return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+        }
+        const plan = order.plan_id
+          ? await getPlanById(c.env.DB, order.plan_id)
+          : await getPlanByCode(c.env.DB, order.product_id, order.plan_code)
+        planName = plan?.name ?? null
+      } else {
+        const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
+        const session = await stripe.checkout.sessions.retrieve(sessionId)
+        if (session.metadata?.product_id?.trim() !== authedProductId) {
+          return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+        }
+        const result = await fulfillCheckoutSession(c.env, stripe, session, {
+          emailSender,
+          waitUntil: safeWaitUntil(c),
+          fetchImpl: deps?.fetchImpl,
+          allowLocalhost: deps?.allowLocalhostWebhook,
+          nowSec: Math.floor(nowFn().getTime() / 1000),
+        })
+        if (result.status === 'unpaid') {
+          return c.json({ error: 'Checkout session has not been paid yet.', code: 'SESSION_UNPAID' }, 409)
+        }
+        if (result.status !== 'ready') {
+          return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+        }
+        order = result.order
+        planName = result.planName
+      }
+
+      return c.json({
+        order: buildFulfillmentOrderPayload(order, planName),
+      })
+    } catch (err) {
+      console.error('[v1/orders/by-session]', err)
+      return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
     }
   })
 

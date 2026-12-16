@@ -80,7 +80,12 @@ function createMockD1(): D1Database {
   } as unknown as D1Database
 }
 
-function createHarness(options?: { now?: () => Date }) {
+function createHarness(options?: {
+  now?: () => Date
+  fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+  allowLocalhostWebhook?: boolean
+  masterKey?: string
+}) {
   const db = createMockD1()
   const sentEmails: Array<{ from: string; to: string; subject: string; html: string }> = []
   const checkoutSessions = new Map<string, Record<string, unknown>>()
@@ -170,6 +175,7 @@ function createHarness(options?: { now?: () => Date }) {
     RESEND_FROM_NAME: 'Billing',
     ADMIN_SECRET: 'super-admin-secret',
     SUPPORT_EMAIL: 'support@fwqaaq.com',
+    FULFILLMENT_MASTER_KEY: options?.masterKey,
   }
 
   const app = createApp({
@@ -178,6 +184,8 @@ function createHarness(options?: { now?: () => Date }) {
       sentEmails.push(message)
     },
     now: options?.now,
+    fetchImpl: options?.fetchImpl,
+    allowLocalhostWebhook: options?.allowLocalhostWebhook,
   })
 
   const req = (path: string, init?: RequestInit) => app.request(path, init, env)
@@ -1450,5 +1458,890 @@ describe('Phase H1: Data Foundation & Fulfillment Kernel', () => {
     })
     assert.equal(noopRes.status, 'already_delivered')
     assert.equal(called, false)
+  })
+})
+
+describe('Phase H2: Stripe API & Lifecycle Integration', () => {
+  const adminHeaders = {
+    'X-Admin-Secret': 'super-admin-secret',
+    'Content-Type': 'application/json',
+  }
+  const h2MasterKey = 'h2-unit-test-master-key-32-bytes'
+
+  it('creates digital product, validates webhook URL & manual license rejection, issues fulfillment secret, and enforces checkout params', async () => {
+    const h = createHarness({ masterKey: h2MasterKey })
+
+    // Reject SSRF/HTTP fulfillment_webhook_url
+    const badProd = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'bad-digital',
+        name: 'Bad Digital',
+        kind: 'digital',
+        fulfillment_webhook_url: 'http://127.0.0.1/webhook',
+      }),
+    })
+    assert.equal(badProd.status, 400)
+
+    // Create valid digital product with send_buyer_email = 0
+    const createProd = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'shopanything',
+        name: 'ShopAnything <Pro>',
+        kind: 'digital',
+        allowed_origins: 'https://shopanything.fwqaaq.com',
+        send_buyer_email: 0,
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+        fulfillment_redirect_url:
+          'https://shopanything.fwqaaq.com/success?session_id={{session_id}}&order_id={{order_id}}&item={{external_item_id}}',
+      }),
+    })
+    assert.equal(createProd.status, 201)
+
+    // Generate fulfillment secret -> returns whsec_v2_* once, hides encrypted field in GET product
+    const secRes = await h.req('/admin/api/products/shopanything/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(secRes.status, 200)
+    const secJson = (await secRes.json()) as { ok: boolean; productId: string; secret: string }
+    assert.equal(secJson.ok, true)
+    assert.match(secJson.secret, /^whsec_v2_[0-9a-f]{48}$/)
+
+    const prodGet = await h.req('/admin/api/products/shopanything', { headers: adminHeaders })
+    const prodJson = (await prodGet.json()) as Record<string, unknown>
+    assert.equal(prodJson.has_fulfillment_secret, true)
+    assert.equal(prodJson.fulfillment_secret_enc, undefined)
+
+    // Missing master key returns 500 MISSING_MASTER_KEY
+    const hNoMaster = createHarness()
+    await hNoMaster.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'no-mk', name: 'No MK', kind: 'digital' }),
+    })
+    const noMkRes = await hNoMaster.req('/admin/api/products/no-mk/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(noMkRes.status, 500)
+    assert.equal(((await noMkRes.json()) as { code: string }).code, 'MISSING_MASTER_KEY')
+
+    // Reject manual license issuance for digital products
+    const manualLic = await h.req('/admin/api/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ productId: 'shopanything', email: 'buyer@example.com' }),
+    })
+    assert.equal(manualLic.status, 400)
+    assert.equal(((await manualLic.json()) as { code: string }).code, 'NOT_A_LICENSE_PRODUCT')
+
+    // Add fixed plan
+    const planRes = await h.req('/admin/api/products/shopanything/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'tier-1900',
+        name: 'Digital Tier $19',
+        mode: 'payment',
+        stripe_price_id: 'price_tier_1900',
+        unit_amount: 1900,
+        currency: 'usd',
+        entitlements: ['artbook'],
+      }),
+    })
+    assert.equal(planRes.status, 201)
+
+    // Reject reserved metadata key overwrite
+    const badMeta = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'shopanything',
+        planCode: 'tier-1900',
+        metadata: { product_id: 'evil-prod' },
+      }),
+    })
+    assert.equal(badMeta.status, 400)
+    assert.equal(((await badMeta.json()) as { code: string }).code, 'RESERVED_METADATA_KEY')
+
+    // Reject invalid quantity (0 / 100 / float)
+    for (const badQty of [0, -1, 100, 1.5]) {
+      const qtyRes = await h.req('/v1/checkout-sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: 'shopanything', planCode: 'tier-1900', quantity: badQty }),
+      })
+      assert.equal(qtyRes.status, 400)
+    }
+
+    // Reject disallowed successUrl origin (ShopAnything origin check)
+    const badOrigin = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'shopanything',
+        planCode: 'tier-1900',
+        successUrl: 'https://evil.example/done',
+      }),
+    })
+    assert.equal(badOrigin.status, 400)
+    assert.equal(((await badOrigin.json()) as { code: string }).code, 'INVALID_REDIRECT_URL')
+
+    // Valid checkout with externalItemId, externalItemName, quantity, allowPromotionCodes, custom metadata, allowed successUrl
+    const okCheckout = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'shopanything',
+        planCode: 'tier-1900',
+        externalItemId: 'wlop-2026',
+        externalItemName: 'WLOP 2026 Artbook',
+        quantity: 2,
+        allowPromotionCodes: true,
+        customerEmail: 'buyer@example.com',
+        clientReferenceId: 'user_42',
+        successUrl: 'https://shopanything.fwqaaq.com/collection?session_id={CHECKOUT_SESSION_ID}',
+        metadata: { category: 'artbook', source: 'web' },
+      }),
+    })
+    assert.equal(okCheckout.status, 201)
+    assert.equal(h.createdSessions.length, 1)
+    const csParams = h.createdSessions[0]!
+    assert.deepEqual(csParams.line_items, [{ price: 'price_tier_1900', quantity: 2 }])
+    assert.equal(csParams.allow_promotion_codes, true)
+    assert.equal(csParams.client_reference_id, 'user_42')
+    assert.equal(csParams.success_url, 'https://shopanything.fwqaaq.com/collection?session_id={CHECKOUT_SESSION_ID}')
+    assert.deepEqual(csParams.custom_text, { submit: { message: 'WLOP 2026 Artbook' } })
+    assert.deepEqual(csParams.payment_intent_data, { description: 'WLOP 2026 Artbook' })
+    const csMeta = csParams.metadata as Record<string, string>
+    assert.equal(csMeta.product_id, 'shopanything')
+    assert.equal(csMeta.product_kind, 'digital')
+    assert.equal(csMeta.external_item_id, 'wlop-2026')
+    assert.equal(csMeta.external_item_name, 'WLOP 2026 Artbook')
+    assert.equal(csMeta.category, 'artbook')
+    assert.equal(csMeta.source, 'web')
+  })
+
+  it('fulfills digital order with coupon discount, enforces 502 retry & 4xx permanent failure, deduplicates webhook, and sends conditional email', async () => {
+    const deliveredRequests: Array<{ url: string; headers: Record<string, string>; body: string }> = []
+    let downstreamBehavior: '503' | '400' | '200' = '503'
+
+    const h = createHarness({
+      masterKey: h2MasterKey,
+      now: () => new Date('2026-06-01T12:00:00.000Z'),
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString()
+        const headers = (init?.headers ?? {}) as Record<string, string>
+        const body = String(init?.body ?? '')
+        deliveredRequests.push({ url, headers, body })
+        if (downstreamBehavior === '503') return new Response('down', { status: 503 })
+        if (downstreamBehavior === '400') return new Response('bad payload', { status: 400 })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+    })
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'shopanything',
+        name: 'ShopAnything',
+        kind: 'digital',
+        send_buyer_email: 0,
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+        fulfillment_redirect_url: 'https://shopanything.fwqaaq.com/done?order={{order_id}}&item={{external_item_id}}',
+      }),
+    })
+    const secJson = (await (
+      await h.req('/admin/api/products/shopanything/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    ).json()) as { secret: string }
+    await h.req('/admin/api/products/shopanything/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'tier-1900',
+        name: 'Digital Tier $19',
+        mode: 'payment',
+        stripe_price_id: 'price_tier_1900',
+        unit_amount: 1900,
+        currency: 'usd',
+        entitlements: ['artbook'],
+      }),
+    })
+
+    // Discounted digital session: 2 x $19 = $38 subtotal, $30.40 total after 20% coupon
+    const paidSession = {
+      id: 'cs_dig_1',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'Buyer@Example.com' },
+      customer: 'cus_dig_1',
+      payment_intent: 'pi_dig_1',
+      client_reference_id: 'uid_99',
+      amount_subtotal: 3800,
+      amount_total: 3040,
+      currency: 'usd',
+      line_items: { data: [{ quantity: 2 }] },
+      metadata: {
+        product_id: 'shopanything',
+        plan_id: 'shopanything:tier-1900',
+        plan_code: 'tier-1900',
+        plan_name: 'Digital Tier $19',
+        external_item_id: 'wlop-2026',
+        external_item_name: 'WLOP <2026> Artbook',
+        category: 'artbook',
+      },
+    }
+    h.checkoutSessions.set('cs_dig_1', paidSession)
+
+    // 1. Downstream returns 503 -> webhook returns 502 so Stripe retries; order is persisted, no email (send_buyer_email=0)
+    h.setNextEvent({
+      id: 'evt_dig_1',
+      type: 'checkout.session.completed',
+      data: { object: paidSession },
+    })
+    const wh502 = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(wh502.status, 502)
+    assert.equal(deliveredRequests.length, 1)
+    assert.equal(h.sentEmails.length, 0)
+
+    const ordersRes1 = await h.req('/admin/api/orders?productId=shopanything', { headers: adminHeaders })
+    const ordersJson1 = (await ordersRes1.json()) as {
+      orders: Array<{
+        id: string
+        kind: string
+        amount_subtotal: number
+        amount_total: number
+        quantity: number
+        fulfillment_status: string
+        license_key: string | null
+      }>
+    }
+    assert.equal(ordersJson1.orders.length, 1)
+    const order1 = ordersJson1.orders[0]!
+    assert.equal(order1.kind, 'digital')
+    assert.equal(order1.amount_subtotal, 3800)
+    assert.equal(order1.amount_total, 3040)
+    assert.equal(order1.quantity, 2)
+    assert.equal(order1.fulfillment_status, 'failed')
+    assert.equal(order1.license_key, null)
+
+    // Verify no license key was generated in DB
+    const licsRes = await h.req('/admin/api/licenses?productId=shopanything', { headers: adminHeaders })
+    assert.equal(((await licsRes.json()) as { licenses: unknown[] }).licenses.length, 0)
+
+    // 2. Downstream recovers -> replay same evt_dig_1 succeeds 200, no duplicate order, valid HMAC signature
+    downstreamBehavior = '200'
+    const wh200 = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(wh200.status, 200)
+    assert.equal(deliveredRequests.length, 2)
+
+    const delivery2 = deliveredRequests[1]!
+    const nowSec = Math.floor(new Date('2026-06-01T12:00:00.000Z').getTime() / 1000)
+    assert.equal(
+      await verifyFulfillmentWebhookSignature(
+        secJson.secret,
+        delivery2.body,
+        delivery2.headers['X-Stripe-V2-Signature'],
+        { nowSec },
+      ),
+      true,
+    )
+    const whPayload = JSON.parse(delivery2.body) as {
+      event: string
+      order: {
+        id: string
+        amountSubtotal: number
+        amountTotal: number
+        quantity: number
+        items: Array<{ externalItemId: string; planCode: string; quantity: number }>
+      }
+    }
+    assert.equal(whPayload.event, 'order.fulfilled')
+    assert.equal(whPayload.order.id, order1.id)
+    assert.equal(whPayload.order.amountSubtotal, 3800)
+    assert.equal(whPayload.order.amountTotal, 3040)
+    assert.equal(whPayload.order.quantity, 2)
+    assert.equal(whPayload.order.items[0]?.externalItemId, 'wlop-2026')
+
+    // 3. Replaying evt_dig_1 after 200 does NOT re-call fetch or duplicate orders
+    const whDup = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(whDup.status, 200)
+    assert.equal(((await whDup.json()) as { duplicate?: boolean }).duplicate, true)
+    assert.equal(deliveredRequests.length, 2)
+
+    // 4. Status endpoint returns digital payload without license key
+    const statusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status')
+    assert.equal(statusRes.status, 200)
+    const statusJson = (await statusRes.json()) as Record<string, unknown>
+    assert.equal(statusJson.status, 'ready')
+    assert.equal(statusJson.kind, 'digital')
+    assert.equal(statusJson.orderId, order1.id)
+    assert.equal(statusJson.fulfillmentStatus, 'delivered')
+    assert.equal(statusJson.licenseKey, undefined)
+    assert.match(String(statusJson.redirectUrl), new RegExp(`order=${order1.id}&item=wlop-2026`))
+
+    // 5. Downstream 4xx returns 200 (permanent failure) and marks failed, and send_buyer_email=1 sends keyless order email
+    await h.req('/admin/api/products/shopanything', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ send_buyer_email: 1 }),
+    })
+    downstreamBehavior = '400'
+    const paidSession2 = {
+      ...paidSession,
+      id: 'cs_dig_2',
+      payment_intent: 'pi_dig_2',
+      amount_subtotal: 1900,
+      amount_total: 1900,
+      line_items: { data: [{ quantity: 1 }] },
+    }
+    h.checkoutSessions.set('cs_dig_2', paidSession2)
+    h.setNextEvent({
+      id: 'evt_dig_2',
+      type: 'checkout.session.completed',
+      data: { object: paidSession2 },
+    })
+    const wh4xx = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(wh4xx.status, 200)
+    assert.equal(h.sentEmails.length, 1)
+    assert.match(h.sentEmails[0]!.subject, /Order Confirmed/)
+    assert.ok(h.sentEmails[0]!.html.includes('WLOP &lt;2026&gt; Artbook'))
+    assert.ok(h.sentEmails[0]!.html.includes('No license key is required'))
+    assert.ok(!h.sentEmails[0]!.html.includes('Your license key'))
+
+    // Admin orders filter & manual retry
+    const failedOrders = (await (
+      await h.req('/admin/api/orders?productId=shopanything&fulfillmentStatus=failed', { headers: adminHeaders })
+    ).json()) as { orders: Array<{ id: string; deliveries: Array<{ event_id: string }> }> }
+    assert.equal(failedOrders.orders.length, 1)
+    const failedEventId = failedOrders.orders[0]!.deliveries[0]!.event_id
+
+    downstreamBehavior = '200'
+    const retryRes = await h.req(`/admin/api/fulfillments/${encodeURIComponent(failedEventId)}/retry`, {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(retryRes.status, 200)
+    const retryJson = (await retryRes.json()) as { ok: boolean; result: { status: string } }
+    assert.equal(retryJson.ok, true)
+    assert.equal(retryJson.result.status, 'delivered')
+  })
+
+  it('handles partial refund, full refund, dispute, and subscription lifecycle events on digital orders', async () => {
+    const deliveredEvents: Array<{ eventId: string; event: string; order: Record<string, unknown> }> = []
+    const h = createHarness({
+      masterKey: h2MasterKey,
+      now: () => new Date('2026-06-01T12:00:00.000Z'),
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          eventId: string
+          event: string
+          order: Record<string, unknown>
+        }
+        deliveredEvents.push(body)
+        return new Response('ok', { status: 200 })
+      },
+    })
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'shopanything',
+        name: 'ShopAnything',
+        kind: 'digital',
+        send_buyer_email: 0,
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      }),
+    })
+    await h.req('/admin/api/products/shopanything/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    await h.req('/admin/api/products/shopanything/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'pro-monthly',
+        name: 'Pro Monthly',
+        mode: 'subscription',
+        stripe_price_id: 'price_sub_pro',
+        unit_amount: 1000,
+        currency: 'usd',
+        billing_interval: 'month',
+        entitlements: ['pro'],
+      }),
+    })
+    await h.req('/admin/api/products/shopanything/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'ultra-monthly',
+        name: 'Ultra Monthly',
+        mode: 'subscription',
+        stripe_price_id: 'price_sub_ultra',
+        unit_amount: 2000,
+        currency: 'usd',
+        billing_interval: 'month',
+        entitlements: ['pro', 'ultra'],
+      }),
+    })
+
+    // 1. Subscription checkout -> order.fulfilled
+    const futureUnix = Math.floor(Date.now() / 1000) + 30 * 86400
+    h.subscriptions.set('sub_dig_1', {
+      id: 'sub_dig_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: futureUnix, price: { id: 'price_sub_pro' } }] },
+    })
+    const subSession = {
+      id: 'cs_sub_dig_1',
+      mode: 'subscription',
+      payment_status: 'paid',
+      customer_details: { email: 'sub@example.com' },
+      customer: 'cus_sub_1',
+      subscription: 'sub_dig_1',
+      payment_intent: 'pi_sub_1',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      metadata: {
+        product_id: 'shopanything',
+        plan_id: 'shopanything:pro-monthly',
+        plan_code: 'pro-monthly',
+        plan_name: 'Pro Monthly',
+      },
+    }
+    h.setNextEvent({ id: 'evt_sub_cs', type: 'checkout.session.completed', data: { object: subSession } })
+    assert.equal(
+      (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
+      200,
+    )
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.fulfilled')
+
+    // 2. Initial subscription_create invoice must NOT emit order.fulfilled or subscription.renewed
+    h.setNextEvent({
+      id: 'evt_inv_init',
+      type: 'invoice.payment_succeeded',
+      data: {
+        object: {
+          id: 'in_init_1',
+          billing_reason: 'subscription_create',
+          parent: { subscription_details: { subscription: 'sub_dig_1' } },
+        },
+      },
+    })
+    assert.equal(
+      (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
+      200,
+    )
+    assert.equal(deliveredEvents.length, 1)
+
+    // 3. Payment failed -> past_due + subscription.past_due
+    h.setNextEvent({
+      id: 'evt_inv_fail',
+      type: 'invoice.payment_failed',
+      data: {
+        object: {
+          id: 'in_fail_1',
+          parent: { subscription_details: { subscription: 'sub_dig_1' } },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'subscription.past_due')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'past_due')
+
+    // 4. Renewal invoice.payment_succeeded -> back to paid + subscription.renewed
+    h.subscriptions.set('sub_dig_1', {
+      id: 'sub_dig_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: futureUnix + 30 * 86400, price: { id: 'price_sub_pro' } }] },
+    })
+    h.setNextEvent({
+      id: 'evt_inv_renew',
+      type: 'invoice.payment_succeeded',
+      data: {
+        object: {
+          id: 'in_renew_1',
+          billing_reason: 'subscription_cycle',
+          parent: { subscription_details: { subscription: 'sub_dig_1' } },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'subscription.renewed')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'paid')
+
+    // 5. customer.subscription.updated -> syncs planCode/entitlements/cancelAtPeriodEnd + subscription.updated
+    h.setNextEvent({
+      id: 'evt_sub_upd',
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_dig_1',
+          status: 'active',
+          cancel_at_period_end: true,
+          items: { data: [{ current_period_end: futureUnix + 60 * 86400, price: { id: 'price_sub_ultra' } }] },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'subscription.updated')
+    assert.equal(deliveredEvents.at(-1)?.order.planCode, 'ultra-monthly')
+    assert.equal(deliveredEvents.at(-1)?.order.cancelAtPeriodEnd, true)
+    assert.deepEqual(deliveredEvents.at(-1)?.order.entitlements, ['pro', 'ultra'])
+
+    // 6. Subscription deleted -> status expired + subscription.expired
+    h.setNextEvent({
+      id: 'evt_sub_del',
+      type: 'customer.subscription.deleted',
+      data: { object: { id: 'sub_dig_1' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'subscription.expired')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'expired')
+
+    // Filter orders by status=expired
+    const expiredOrders = (await (
+      await h.req('/admin/api/orders?productId=shopanything&status=expired', { headers: adminHeaders })
+    ).json()) as { orders: Array<{ id: string; status: string }> }
+    assert.equal(expiredOrders.orders.length, 1)
+    assert.equal(expiredOrders.orders[0]?.status, 'expired')
+
+    // Create a paid one-time order for partial & full refund
+    await h.req('/admin/api/products/shopanything/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'pack-one',
+        name: 'Pack One',
+        mode: 'payment',
+        stripe_price_id: 'price_pack_one',
+        unit_amount: 1000,
+        currency: 'usd',
+      }),
+    })
+    h.setNextEvent({
+      id: 'evt_ref_cs',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_ref_1',
+          mode: 'payment',
+          payment_status: 'paid',
+          customer_details: { email: 'refund@example.com' },
+          customer: 'cus_ref_1',
+          payment_intent: 'pi_ref_1',
+          amount_subtotal: 1000,
+          amount_total: 1000,
+          currency: 'usd',
+          metadata: { product_id: 'shopanything', plan_id: 'shopanything:pack-one', plan_code: 'pack-one' },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+
+    // 7. Partial refund -> status partially_refunded + order.partially_refunded (NOT order.refunded)
+    h.setNextEvent({
+      id: 'evt_part_ref',
+      type: 'charge.refunded',
+      data: { object: { refunded: false, amount: 1000, amount_refunded: 400, payment_intent: 'pi_ref_1' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.partially_refunded')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'partially_refunded')
+    assert.equal(deliveredEvents.at(-1)?.order.amountRefunded, 400)
+
+    // 8. Full refund -> status refunded + order.refunded
+    h.setNextEvent({
+      id: 'evt_full_ref',
+      type: 'charge.refunded',
+      data: { object: { refunded: true, amount: 1000, amount_refunded: 1000, payment_intent: 'pi_ref_1' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.refunded')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'refunded')
+    assert.equal(deliveredEvents.at(-1)?.order.amountRefunded, 1000)
+
+    // 9. Dispute on another paid order -> status disputed + order.disputed
+    h.setNextEvent({
+      id: 'evt_disp_cs',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_disp_1',
+          mode: 'payment',
+          payment_status: 'paid',
+          customer_details: { email: 'dispute@example.com' },
+          customer: 'cus_disp_1',
+          payment_intent: 'pi_disp_1',
+          amount_subtotal: 1000,
+          amount_total: 1000,
+          currency: 'usd',
+          metadata: { product_id: 'shopanything', plan_id: 'shopanything:pack-one', plan_code: 'pack-one' },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    h.setNextEvent({
+      id: 'evt_disp',
+      type: 'charge.dispute.created',
+      data: { object: { payment_intent: 'pi_disp_1' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.disputed')
+    assert.equal(deliveredEvents.at(-1)?.order.status, 'disputed')
+  })
+
+  it('authenticates Pull GET /v1/orders/by-session/:sessionId, isolates products, and falls back to Stripe session retrieve', async () => {
+    const webhookHits: string[] = []
+    const h = createHarness({
+      masterKey: h2MasterKey,
+      now: () => new Date('2026-06-01T12:00:00.000Z'),
+      fetchImpl: async (input) => {
+        webhookHits.push(typeof input === 'string' ? input : input.toString())
+        return new Response('ok', { status: 200 })
+      },
+    })
+
+    // Create two digital products with separate secrets
+    for (const pid of ['prod-a', 'prod-b']) {
+      await h.req('/admin/api/products', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: pid,
+          name: `Product ${pid}`,
+          kind: 'digital',
+          send_buyer_email: 0,
+          fulfillment_webhook_url: `https://${pid}.example.com/webhook`,
+        }),
+      })
+      await h.req(`/admin/api/products/${pid}/plans`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: 'base',
+          name: 'Base Plan',
+          mode: 'payment',
+          stripe_price_id: `price_${pid}`,
+          unit_amount: 1500,
+          currency: 'usd',
+          entitlements: ['download'],
+        }),
+      })
+    }
+
+    const secA = (
+      (await (
+        await h.req('/admin/api/products/prod-a/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+      ).json()) as { secret: string }
+    ).secret
+    const secB = (
+      (await (
+        await h.req('/admin/api/products/prod-b/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+      ).json()) as { secret: string }
+    ).secret
+
+    h.checkoutSessions.set('cs_pull_a', {
+      id: 'cs_pull_a',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'pull@example.com' },
+      payment_intent: 'pi_pull_a',
+      amount_subtotal: 1500,
+      amount_total: 1500,
+      currency: 'usd',
+      metadata: {
+        product_id: 'prod-a',
+        plan_id: 'prod-a:base',
+        plan_code: 'base',
+        plan_name: 'Base Plan',
+        external_item_id: 'item-a-1',
+      },
+    })
+
+    // Missing or wrong Bearer token -> 401
+    assert.equal((await h.req('/v1/orders/by-session/cs_pull_a')).status, 401)
+    assert.equal(
+      (await h.req('/v1/orders/by-session/cs_pull_a', { headers: { Authorization: 'Bearer wrong_secret' } })).status,
+      401,
+    )
+
+    // Cross-product isolation: prod-b secret cannot pull prod-a session -> 404
+    const crossPull = await h.req('/v1/orders/by-session/cs_pull_a', {
+      headers: { Authorization: `Bearer ${secB}` },
+    })
+    assert.equal(crossPull.status, 404)
+
+    // Valid prod-a secret pulls cs_pull_a when not yet in DB -> syncs from Stripe, fulfills, and returns order
+    const okPull = await h.req('/v1/orders/by-session/cs_pull_a', {
+      headers: { Authorization: `Bearer ${secA}` },
+    })
+    assert.equal(okPull.status, 200)
+    const pullJson = (await okPull.json()) as {
+      order: {
+        id: string
+        sessionId: string
+        productId: string
+        externalItemId: string
+        items: Array<{ externalItemId: string; planCode: string; quantity: number }>
+      }
+    }
+    assert.ok(pullJson.order.id.startsWith('ord_'))
+    assert.equal(pullJson.order.sessionId, 'cs_pull_a')
+    assert.equal(pullJson.order.productId, 'prod-a')
+    assert.equal(pullJson.order.externalItemId, 'item-a-1')
+    assert.equal(pullJson.order.items[0]?.planCode, 'base')
+    assert.equal(webhookHits.length, 1)
+
+    // Second Pull hits DB directly without re-pushing webhook
+    const okPull2 = await h.req('/v1/orders/by-session/cs_pull_a', {
+      headers: { Authorization: `Bearer ${secA}` },
+    })
+    assert.equal(okPull2.status, 200)
+    assert.equal(webhookHits.length, 1)
+
+    // Cross-product check after DB insertion still returns 404
+    const crossPullAfter = await h.req('/v1/orders/by-session/cs_pull_a', {
+      headers: { Authorization: `Bearer ${secB}` },
+    })
+    assert.equal(crossPullAfter.status, 404)
+  })
+
+  it('renders keyless digital landing, success, resend-key, and subscription portal pages safely', async () => {
+    const h = createHarness({ masterKey: h2MasterKey })
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'dig-shop',
+        name: 'Digital <Store>',
+        kind: 'digital',
+        send_buyer_email: 0,
+        fulfillment_redirect_url:
+          'https://shopanything.fwqaaq.com/done?sid={{session_id}}&oid={{order_id}}&item={{external_item_id}}',
+      }),
+    })
+    await h.req('/admin/api/products/dig-shop/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'one-time',
+        name: 'One-time Item',
+        mode: 'payment',
+        stripe_price_id: 'price_dig_one',
+        unit_amount: 1200,
+        currency: 'usd',
+      }),
+    })
+
+    // Landing page for one-time digital product: no device limits, no Resend Key, no Manage Billing
+    const landingOneTime = await (await h.req('/p/dig-shop')).text()
+    assert.ok(landingOneTime.includes('Digital &lt;Store&gt;'))
+    assert.ok(!landingOneTime.includes('Resend Key'))
+    assert.ok(!landingOneTime.includes('Manage Billing'))
+    assert.ok(!landingOneTime.includes('Up to '))
+    assert.ok(!landingOneTime.includes('devices'))
+
+    // Resend-key page for digital gives accurate guidance
+    const resendHtml = await (await h.req('/p/dig-shop/resend-key')).text()
+    assert.ok(resendHtml.includes('do not use license keys'))
+
+    // Portal GET for one-time digital shows no-portal page
+    const portalOneTime = await (await h.req('/p/dig-shop/portal')).text()
+    assert.ok(portalOneTime.includes('only offers one-time digital purchases'))
+
+    // Add subscription plan -> landing now shows Manage Billing, portal renders email + orderId form
+    await h.req('/admin/api/products/dig-shop/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'vip-sub',
+        name: 'VIP Monthly',
+        mode: 'subscription',
+        stripe_price_id: 'price_dig_sub',
+        unit_amount: 900,
+        currency: 'usd',
+        billing_interval: 'month',
+      }),
+    })
+    const landingWithSub = await (await h.req('/p/dig-shop')).text()
+    assert.ok(landingWithSub.includes('Manage Billing'))
+    assert.ok(!landingWithSub.includes('Resend Key'))
+
+    const portalFormHtml = await (await h.req('/p/dig-shop/portal')).text()
+    assert.ok(portalFormHtml.includes('name="orderId"'))
+    assert.ok(portalFormHtml.includes('name="email"'))
+
+    // Digital success fallback page renders order details + escaped redirect button
+    h.checkoutSessions.set('cs_dig_page', {
+      id: 'cs_dig_page',
+      mode: 'subscription',
+      payment_status: 'paid',
+      customer_details: { email: 'pagebuyer@example.com' },
+      customer: 'cus_page_1',
+      subscription: 'sub_page_1',
+      amount_subtotal: 900,
+      amount_total: 900,
+      currency: 'usd',
+      metadata: {
+        product_id: 'dig-shop',
+        plan_id: 'dig-shop:vip-sub',
+        plan_code: 'vip-sub',
+        plan_name: 'VIP Monthly',
+        external_item_id: 'pack-77',
+        external_item_name: 'VIP <Pack>',
+      },
+    })
+    h.subscriptions.set('sub_page_1', {
+      id: 'sub_page_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: Math.floor(Date.now() / 1000) + 86400 }] },
+    })
+
+    const successRes = await h.req('/p/dig-shop/success?session_id=cs_dig_page')
+    assert.equal(successRes.status, 200)
+    const successHtml = await successRes.text()
+    assert.ok(successHtml.includes('Order Confirmed'))
+    assert.ok(successHtml.includes('No license key is required'))
+    assert.ok(successHtml.includes('VIP &lt;Pack&gt;'))
+    assert.ok(successHtml.includes('https://shopanything.fwqaaq.com/done?sid=cs_dig_page&amp;oid=ord_'))
+    assert.ok(successHtml.includes('&amp;item=pack-77'))
+    assert.ok(successHtml.includes('Manage subscription'))
+
+    // Extract orderId from successHtml and verify POST /p/dig-shop/portal redirects to billing portal
+    const orderMatch = successHtml.match(/ord_[0-9a-f]+/)
+    assert.ok(orderMatch, 'expected orderId in successHtml')
+    const portalSubmit = await h.req('/p/dig-shop/portal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ email: 'pagebuyer@example.com', orderId: orderMatch![0] }).toString(),
+    })
+    assert.equal(portalSubmit.status, 303)
+    assert.match(portalSubmit.headers.get('location') ?? '', /^https:\/\/billing\.stripe\.test\/session\//)
   })
 })

@@ -6,11 +6,18 @@ import {
   getLatestActiveLicenseByEmail,
   getLicenseByKey,
   getLicenseBySession,
+  getOrderById,
+  getOrderBySession,
   getPlanByCode,
+  getPlanById,
   listPlansByProduct,
 } from '../db.ts'
 import {
   cancelPage,
+  digitalNoLicensePage,
+  digitalNoPortalPage,
+  digitalPortalFormPage,
+  digitalSuccessPage,
   donationNoLicensePage,
   donationSuccessPage,
   landingPage,
@@ -21,7 +28,12 @@ import {
   successPage,
 } from '../pages.ts'
 import { defaultSendEmail, sendLicenseEmail } from '../services/email.ts'
-import { checkRateLimit, getClientIp, renderActivationUrl } from '../services/security.ts'
+import {
+  checkRateLimit,
+  getClientIp,
+  renderActivationUrl,
+  renderFulfillmentRedirectUrl,
+} from '../services/security.ts'
 import { fulfillCheckoutSession, mkStripe } from '../services/stripe.ts'
 import type { AppEnv } from '../types.ts'
 import type { RouteDeps } from './v1.ts'
@@ -67,6 +79,23 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
           const plan = await getPlanByCode(c.env.DB, product.id, existing.plan_code)
           return c.html(donationSuccessPage(product.name, existing.email, plan?.name ?? existing.plan_code, backUrl))
         }
+      } else if (kind === 'digital') {
+        const existing = await getOrderBySession(c.env.DB, sessionId)
+        if (existing) {
+          const plan = existing.plan_id
+            ? await getPlanById(c.env.DB, existing.plan_id)
+            : await getPlanByCode(c.env.DB, product.id, existing.plan_code)
+          return c.html(
+            digitalSuccessPage({
+              order: existing,
+              productName: product.name,
+              planName: plan?.name ?? existing.plan_code,
+              redirectUrl: renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, existing),
+              portalUrl: existing.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null,
+              backUrl,
+            }),
+          )
+        }
       } else {
         const existing = await getLicenseBySession(c.env.DB, sessionId)
         if (existing) {
@@ -92,10 +121,28 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
         const result = await fulfillCheckoutSession(c.env, stripe, session, {
           emailSender,
           waitUntil: safeWaitUntil(c),
+          fetchImpl: deps?.fetchImpl,
+          allowLocalhost: deps?.allowLocalhostWebhook,
+          nowSec: Math.floor(nowFn().getTime() / 1000),
         })
         if (result.status === 'ready') {
           if (result.kind === 'donation') {
             return c.html(donationSuccessPage(result.product.name, result.donation.email, result.planName, backUrl))
+          }
+          if (result.kind === 'digital') {
+            return c.html(
+              digitalSuccessPage({
+                order: result.order,
+                productName: result.product.name,
+                planName: result.planName,
+                redirectUrl: renderFulfillmentRedirectUrl(result.product.fulfillment_redirect_url, result.order),
+                portalUrl:
+                  result.order.mode === 'subscription'
+                    ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
+                    : null,
+                backUrl,
+              }),
+            )
           }
           return c.html(
             successPage({
@@ -143,6 +190,13 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
     }
+    if (product.kind === 'digital') {
+      const plans = await listPlansByProduct(c.env.DB, product.id, true)
+      const portalUrl = plans.some((p) => p.mode === 'subscription')
+        ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal`
+        : null
+      return c.html(digitalNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl, { portalUrl }))
+    }
     return c.html(resendKeyPage({ productName: product.name, backUrl }))
   })
 
@@ -154,6 +208,13 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
+    }
+    if (product.kind === 'digital') {
+      const plans = await listPlansByProduct(c.env.DB, product.id, true)
+      const portalUrl = plans.some((p) => p.mode === 'subscription')
+        ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal`
+        : null
+      return c.html(digitalNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl, { portalUrl }))
     }
 
     const ip = getClientIp(c)
@@ -223,6 +284,14 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
     }
+    if (product.kind === 'digital') {
+      const plans = await listPlansByProduct(c.env.DB, product.id, true)
+      const hasSubPlan = plans.some((p) => p.mode === 'subscription')
+      if (!hasSubPlan) {
+        return c.html(digitalNoPortalPage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
+      }
+      return c.html(digitalPortalFormPage({ productName: product.name, backUrl }))
+    }
     return c.html(portalFormPage({ productName: product.name, backUrl }))
   })
 
@@ -232,6 +301,51 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
     const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
+    if (product.kind === 'donation') {
+      return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl), 400)
+    }
+
+    if (product.kind === 'digital') {
+      const plans = await listPlansByProduct(c.env.DB, product.id, true)
+      const hasSubPlan = plans.some((p) => p.mode === 'subscription')
+      if (!hasSubPlan) {
+        return c.html(digitalNoPortalPage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl), 400)
+      }
+
+      const ip = getClientIp(c)
+      const rl = await checkRateLimit(c.env.DB, `portal:${ip}`, 10, 15 * 60, nowFn().getTime())
+      if (!rl.allowed) {
+        return c.html(digitalPortalFormPage({ productName: product.name, error: 'Too many requests. Please try again later.', backUrl }), 429)
+      }
+
+      const body = await c.req.parseBody()
+      const email = (body['email'] as string | undefined)?.trim().toLowerCase()
+      const orderId = (body['orderId'] as string | undefined)?.trim()
+      if (!email || !orderId) {
+        return c.html(digitalPortalFormPage({ productName: product.name, error: 'Please enter both your purchase email and Order ID.', backUrl }), 400)
+      }
+
+      const order = await getOrderById(c.env.DB, orderId)
+      if (
+        !order ||
+        order.product_id !== productId ||
+        order.email.toLowerCase() !== email ||
+        order.mode !== 'subscription' ||
+        !order.stripe_customer_id
+      ) {
+        return c.html(
+          digitalPortalFormPage({ productName: product.name, error: 'No Stripe subscription billing profile found for that email and Order ID.', backUrl }),
+          404,
+        )
+      }
+
+      const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
+      const portal = await stripe.billingPortal.sessions.create({
+        customer: order.stripe_customer_id,
+        return_url: backUrl,
+      })
+      return c.redirect(portal.url, 303)
+    }
 
     const ip = getClientIp(c)
     const rl = await checkRateLimit(c.env.DB, `portal:${ip}`, 10, 15 * 60, nowFn().getTime())

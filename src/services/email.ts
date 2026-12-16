@@ -1,5 +1,6 @@
-import type { Bindings, CheckoutMode, Product } from '../types.ts'
-import { escapeHtml, renderActivationUrl } from './security.ts'
+import type { Bindings, CheckoutMode, Order, Product } from '../types.ts'
+import { formatMoney } from './pricing.ts'
+import { escapeHtml, renderActivationUrl, renderFulfillmentRedirectUrl } from './security.ts'
 
 export type EmailSender = (
   env: Bindings,
@@ -77,6 +78,44 @@ export async function sendDonationEmail(
   })
 }
 
+export async function sendDigitalOrderEmail(
+  env: Bindings,
+  options: {
+    to: string
+    product: Product
+    planName: string
+    order: Order
+  },
+  sender: EmailSender = defaultSendEmail,
+): Promise<void> {
+  const { to, product, planName, order } = options
+  const baseUrl = env.BASE_URL.replace(/\/+$/, '')
+  const portalUrl =
+    order.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null
+  const redirectUrl = renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, order)
+  const formattedAmount =
+    order.amount_total !== null && order.currency
+      ? formatMoney(order.amount_total, order.currency)
+      : null
+
+  await sender(env, {
+    from: resolveFromAddress(env, product),
+    to,
+    subject: `Order Confirmed — ${product.name} (${order.id})`,
+    html: digitalOrderEmailHtml({
+      email: to,
+      productName: product.name,
+      planName,
+      orderId: order.id,
+      itemName: order.external_item_name,
+      formattedAmount,
+      redirectUrl,
+      portalUrl,
+      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+    }),
+  })
+}
+
 export async function defaultSendEmail(
   env: Bindings,
   message: { from: string; to: string; subject: string; html: string },
@@ -129,6 +168,51 @@ function licenseEmailHtml(params: {
   </ol>
   <p style="color:#6e7781;font-size:12px;margin-top:24px">
     Sent to ${safeEmail}. <a href="${safeResend}">Resend key</a>${portalNote} &middot; <a href="mailto:${safeSupport}">${safeSupport}</a>
+  </p>
+</div>`
+}
+
+function digitalOrderEmailHtml(params: {
+  email: string
+  productName: string
+  planName: string
+  orderId: string
+  itemName: string | null
+  formattedAmount: string | null
+  redirectUrl: string | null
+  portalUrl: string | null
+  supportEmail: string
+}): string {
+  const safeProduct = escapeHtml(params.productName)
+  const safePlan = escapeHtml(params.planName)
+  const safeOrderId = escapeHtml(params.orderId)
+  const safeEmail = escapeHtml(params.email)
+  const safeSupport = escapeHtml(params.supportEmail)
+  const itemRow = params.itemName
+    ? `<div><strong>Item:</strong> ${escapeHtml(params.itemName)}</div>`
+    : ''
+  const amountRow = params.formattedAmount
+    ? `<div><strong>Total Paid:</strong> ${escapeHtml(params.formattedAmount)}</div>`
+    : ''
+  const redirectBtn = params.redirectUrl
+    ? `<p style="text-align:center;margin:20px 0"><a href="${escapeHtml(params.redirectUrl)}" style="display:inline-block;background:#0969da;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:600">Continue to ${safeProduct}</a></p>`
+    : ''
+  const portalNote = params.portalUrl
+    ? ` &middot; <a href="${escapeHtml(params.portalUrl)}">Manage subscription</a>`
+    : ''
+
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:0 auto">
+  <h2 style="color:#1a7f37">Order Confirmed</h2>
+  <p>Thank you for your purchase from <strong>${safeProduct}</strong> (${safePlan}). No license key is required for this digital order.</p>
+  <div style="background:#f6f8fa;border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;font-size:14px;line-height:1.7;margin:16px 0">
+    <div><strong>Order ID:</strong> <span style="font-family:monospace">${safeOrderId}</span></div>
+    <div><strong>Product:</strong> ${safeProduct} (${safePlan})</div>
+    ${itemRow}
+    ${amountRow}
+  </div>
+  ${redirectBtn}
+  <p style="color:#6e7781;font-size:12px;margin-top:24px">
+    Sent to ${safeEmail}${portalNote} &middot; <a href="mailto:${safeSupport}">${safeSupport}</a>
   </p>
 </div>`
 }

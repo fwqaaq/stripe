@@ -1,12 +1,15 @@
 import Stripe from 'stripe'
 import {
   getDonationBySession,
+  getFulfillmentDelivery,
   getLicenseBySession,
   getPlanByCode,
   getPlanById,
   getProduct,
   insertDonation,
   insertLicense,
+  insertOrderIdempotent,
+  updateOrderLicenseKey,
   updateProduct,
 } from '../db.ts'
 import type {
@@ -16,10 +19,23 @@ import type {
   Donation,
   License,
   LicenseStatus,
+  Order,
   Plan,
   Product,
 } from '../types.ts'
-import { defaultSendEmail, sendDonationEmail, sendLicenseEmail, type EmailSender } from './email.ts'
+import {
+  defaultSendEmail,
+  sendDigitalOrderEmail,
+  sendDonationEmail,
+  sendLicenseEmail,
+  type EmailSender,
+} from './email.ts'
+import {
+  buildFulfillmentEventId,
+  enqueueAndDeliverFulfillment,
+  type DeliverFulfillmentResult,
+  type FetchLike,
+} from './fulfillment.ts'
 import { generateKey } from './license-keys.ts'
 import { normalizeCurrency, parseBillingInterval } from './pricing.ts'
 import { parseEntitlements } from './security.ts'
@@ -161,11 +177,120 @@ export function resolveCheckoutMode(session: Stripe.Checkout.Session): CheckoutM
   return session.mode === 'subscription' ? 'subscription' : 'payment'
 }
 
+const PLATFORM_METADATA_KEYS = new Set([
+  'product_id',
+  'product_kind',
+  'plan_id',
+  'plan_code',
+  'plan_name',
+  'external_item_id',
+  'external_item_name',
+  'quantity',
+])
+
+function extractSessionQuantity(session: Stripe.Checkout.Session): number {
+  const lineQty = session.line_items?.data?.[0]?.quantity
+  if (typeof lineQty === 'number' && Number.isInteger(lineQty) && lineQty > 0) {
+    return lineQty
+  }
+  const metaQty = session.metadata?.quantity
+  if (metaQty) {
+    const parsed = Number(metaQty)
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+  return 1
+}
+
+function extractCustomMetadata(metadata: Stripe.Metadata | null | undefined): Record<string, string> {
+  if (!metadata) return {}
+  const custom: Record<string, string> = {}
+  for (const [key, value] of Object.entries(metadata)) {
+    if (!PLATFORM_METADATA_KEYS.has(key) && typeof value === 'string') {
+      custom[key] = value
+    }
+  }
+  return custom
+}
+
+async function triggerOrderFulfillmentIfConfigured(
+  env: Bindings,
+  order: Order,
+  product: Product,
+  planName: string,
+  options?: {
+    fetchImpl?: FetchLike
+    allowLocalhost?: boolean
+    nowSec?: number
+  },
+): Promise<DeliverFulfillmentResult | null> {
+  if (!product.fulfillment_webhook_url?.trim()) {
+    return null
+  }
+  const eventId = buildFulfillmentEventId('order.fulfilled', order.id)
+  const existing = await getFulfillmentDelivery(env.DB, eventId)
+  if (
+    existing?.status === 'failed' &&
+    existing.last_http_status !== null &&
+    existing.last_http_status >= 400 &&
+    existing.last_http_status < 500 &&
+    existing.last_http_status !== 429
+  ) {
+    return {
+      status: 'failed',
+      failureKind: 'permanent',
+      eventId: existing.event_id,
+      httpStatus: existing.last_http_status,
+      error: existing.last_error,
+      delivery: existing,
+    }
+  }
+
+  return enqueueAndDeliverFulfillment(env.DB, {
+    eventType: 'order.fulfilled',
+    order,
+    planName,
+    product,
+    masterKey: env.FULFILLMENT_MASTER_KEY,
+    fetchImpl: options?.fetchImpl,
+    allowLocalhost: options?.allowLocalhost,
+    nowSec: options?.nowSec,
+  })
+}
+
 export type FulfillmentResult =
   | { status: 'unpaid' }
   | { status: 'ignored' }
-  | { status: 'ready'; kind: 'license'; product: Product; planName: string; license: License; created: boolean }
-  | { status: 'ready'; kind: 'donation'; product: Product; planName: string; donation: Donation; created: boolean }
+  | {
+      status: 'ready'
+      kind: 'license'
+      product: Product
+      planName: string
+      license: License
+      order: Order
+      fulfillment: DeliverFulfillmentResult | null
+      created: boolean
+    }
+  | {
+      status: 'ready'
+      kind: 'donation'
+      product: Product
+      planName: string
+      donation: Donation
+      order: Order
+      fulfillment: DeliverFulfillmentResult | null
+      created: boolean
+    }
+  | {
+      status: 'ready'
+      kind: 'digital'
+      product: Product
+      planName: string
+      order: Order
+      fulfillment: DeliverFulfillmentResult | null
+      created: boolean
+    }
 
 export async function fulfillCheckoutSession(
   env: Bindings,
@@ -174,6 +299,9 @@ export async function fulfillCheckoutSession(
   options?: {
     emailSender?: EmailSender
     waitUntil?: (promise: Promise<unknown>) => void
+    fetchImpl?: FetchLike
+    allowLocalhost?: boolean
+    nowSec?: number
   },
 ): Promise<FulfillmentResult> {
   if (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') {
@@ -201,6 +329,58 @@ export async function fulfillCheckoutSession(
   const paymentIntentId = stripeObjectId(session.payment_intent)
   const customerId = stripeObjectId(session.customer)
   const subId = stripeObjectId(session.subscription)
+  const entitlements = parseEntitlements(plan?.entitlements)
+  const quantity = extractSessionQuantity(session)
+  const amountSubtotal =
+    typeof session.amount_subtotal === 'number'
+      ? session.amount_subtotal
+      : typeof session.amount_total === 'number'
+        ? session.amount_total
+        : null
+  const amountTotal = typeof session.amount_total === 'number' ? session.amount_total : null
+  const currency = session.currency ?? plan?.currency ?? null
+  const externalItemId = session.metadata?.external_item_id?.trim() || null
+  const externalItemName = session.metadata?.external_item_name?.trim() || null
+  const customMetadata = extractCustomMetadata(session.metadata)
+
+  let currentPeriodEnd: string | null = null
+  let cancelAtPeriodEnd: 0 | 1 = 0
+  if (subId) {
+    const sub = await stripe.subscriptions.retrieve(subId)
+    currentPeriodEnd = extractSubscriptionPeriodEnd(sub)
+    cancelAtPeriodEnd = sub.cancel_at_period_end ? 1 : 0
+  }
+
+  const hasWebhook = Boolean(product.fulfillment_webhook_url?.trim())
+  const { order: insertedOrder, created: orderCreated } = await insertOrderIdempotent(env.DB, {
+    productId: product.id,
+    planId: plan?.id ?? null,
+    planCode,
+    kind: product.kind,
+    mode,
+    status: 'paid',
+    fulfillmentStatus: hasWebhook ? 'pending' : 'not_applicable',
+    email,
+    clientReferenceId: session.client_reference_id ?? null,
+    externalItemId,
+    externalItemName,
+    quantity,
+    amountSubtotal,
+    amountTotal,
+    amountRefunded: 0,
+    currency,
+    entitlements,
+    metadata: customMetadata,
+    stripeSessionId: session.id,
+    stripePaymentIntentId: paymentIntentId,
+    stripeCustomerId: customerId,
+    stripeSubId: subId,
+    licenseKey: null,
+    currentPeriodEnd,
+    cancelAtPeriodEnd,
+  })
+  let order = insertedOrder
+
   const emailSender = options?.emailSender ?? defaultSendEmail
   const schedule = (p: Promise<unknown>) => {
     if (options?.waitUntil) {
@@ -213,7 +393,8 @@ export async function fulfillCheckoutSession(
   if (product.kind === 'donation') {
     const existing = await getDonationBySession(env.DB, session.id)
     if (existing) {
-      return { status: 'ready', kind: 'donation', product, planName, donation: existing, created: false }
+      const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
+      return { status: 'ready', kind: 'donation', product, planName, donation: existing, order, fulfillment, created: false }
     }
 
     const created = await insertDonation(env.DB, {
@@ -232,26 +413,31 @@ export async function fulfillCheckoutSession(
     const saved = await getDonationBySession(env.DB, session.id)
     if (!saved) return { status: 'ignored' }
 
-    if (created) {
+    if (created && product.send_buyer_email !== 0) {
       schedule(sendDonationEmail(env, { to: email, product, planName }, emailSender))
     }
-    return { status: 'ready', kind: 'donation', product, planName, donation: saved, created }
+    const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
+    return { status: 'ready', kind: 'donation', product, planName, donation: saved, order, fulfillment, created }
+  }
+
+  if (product.kind === 'digital') {
+    if (orderCreated && product.send_buyer_email !== 0) {
+      schedule(sendDigitalOrderEmail(env, { to: email, product, planName, order }, emailSender))
+    }
+    const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
+    return { status: 'ready', kind: 'digital', product, planName, order, fulfillment, created: orderCreated }
   }
 
   const existing = await getLicenseBySession(env.DB, session.id)
   if (existing) {
-    return { status: 'ready', kind: 'license', product, planName, license: existing, created: false }
+    if (order.license_key !== existing.key) {
+      await updateOrderLicenseKey(env.DB, order.id, existing.key)
+      order = { ...order, license_key: existing.key }
+    }
+    const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
+    return { status: 'ready', kind: 'license', product, planName, license: existing, order, fulfillment, created: false }
   }
 
-  let expiresAt: string | null = null
-  let cancelAtPeriodEnd: 0 | 1 = 0
-  if (subId) {
-    const sub = await stripe.subscriptions.retrieve(subId)
-    expiresAt = extractSubscriptionPeriodEnd(sub)
-    cancelAtPeriodEnd = sub.cancel_at_period_end ? 1 : 0
-  }
-
-  const entitlements = parseEntitlements(plan?.entitlements)
   const maxActivations = plan?.max_activations ?? product.max_activations ?? null
   const key = generateKey(product.key_prefix)
 
@@ -270,13 +456,18 @@ export async function fulfillCheckoutSession(
     stripeCustomerId: customerId,
     stripeSubId: subId,
     cancelAtPeriodEnd,
-    expiresAt,
+    expiresAt: currentPeriodEnd,
   })
 
   const saved = await getLicenseBySession(env.DB, session.id)
   if (!saved) return { status: 'ignored' }
 
-  if (created) {
+  if (order.license_key !== saved.key) {
+    await updateOrderLicenseKey(env.DB, order.id, saved.key)
+    order = { ...order, license_key: saved.key }
+  }
+
+  if (created && product.send_buyer_email !== 0) {
     schedule(
       sendLicenseEmail(
         env,
@@ -286,5 +477,6 @@ export async function fulfillCheckoutSession(
     )
   }
 
-  return { status: 'ready', kind: 'license', product, planName, license: saved, created }
+  const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
+  return { status: 'ready', kind: 'license', product, planName, license: saved, order, fulfillment, created }
 }

@@ -124,6 +124,50 @@ export function renderActivationUrl(template: string | null | undefined, license
   return validated.replace(/\{\{\s*key\s*\}\}/g, encodeURIComponent(licenseKey))
 }
 
+export function validateFulfillmentRedirectUrl(rawTemplate: string): string | null {
+  const trimmed = rawTemplate.trim()
+  if (!trimmed) return ''
+
+  const sample = trimmed
+    .replace(/\{\{\s*session_id\s*\}\}/g, 'cs_sample')
+    .replace(/\{\{\s*order_id\s*\}\}/g, 'ord_sample')
+    .replace(/\{\{\s*external_item_id\s*\}\}/g, 'item_sample')
+
+  let parsed: URL
+  try {
+    parsed = new URL(sample)
+  } catch {
+    return null
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null
+  }
+  return trimmed
+}
+
+export function renderFulfillmentRedirectUrl(
+  template: string | null | undefined,
+  order: { id: string; stripe_session_id: string | null; external_item_id: string | null },
+): string | null {
+  if (!template?.trim()) return null
+  const validated = validateFulfillmentRedirectUrl(template)
+  if (!validated) return null
+
+  const rendered = validated
+    .replace(/\{\{\s*session_id\s*\}\}/g, encodeURIComponent(order.stripe_session_id ?? ''))
+    .replace(/\{\{\s*order_id\s*\}\}/g, encodeURIComponent(order.id))
+    .replace(/\{\{\s*external_item_id\s*\}\}/g, encodeURIComponent(order.external_item_id ?? ''))
+
+  try {
+    const parsed = new URL(rendered)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
 export function normalizeMaxActivations(value: unknown): number | null | 'invalid' {
   if (value === null || value === undefined || value === '') return null
   const num = typeof value === 'number' ? value : Number(String(value).trim())
