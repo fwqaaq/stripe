@@ -4,18 +4,48 @@ import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import type Stripe from 'stripe'
+import {
+  claimFulfillmentDelivery,
+  createPlan,
+  createProduct,
+  getFulfillmentDelivery,
+  getOrderByPaymentIntent,
+  getOrderBySession,
+  getOrderBySubId,
+  getProduct,
+  insertFulfillmentDelivery,
+  insertOrderIdempotent,
+  listFulfillmentDeliveries,
+  listOrders,
+  updateOrderStatusByPaymentIntent,
+  updateOrderStatusBySubId,
+  updateProduct,
+} from '../src/db.ts'
 import { createApp } from '../src/index.ts'
+import {
+  buildFulfillmentEventId,
+  enqueueAndDeliverFulfillment,
+} from '../src/services/fulfillment.ts'
 import {
   addBillingInterval,
   computeDefaultLicenseExpiresAt,
   resolvePlanBillingCycle,
 } from '../src/services/pricing.ts'
+import {
+  decryptProjectSecret,
+  encryptProjectSecret,
+  signFulfillmentWebhook,
+  validateFulfillmentWebhookUrl,
+  verifyBearerSecret,
+  verifyFulfillmentWebhookSignature,
+} from '../src/services/security.ts'
 import type { Bindings } from '../src/types.ts'
 
-const MIGRATION_SQL = [
-  readFileSync(resolve(process.cwd(), 'migrations/0001_v2_initial.sql'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'migrations/0002_plan_pricing.sql'), 'utf8'),
-].join('\n')
+const MIGRATION_0001 = readFileSync(resolve(process.cwd(), 'migrations/0001_v2_initial.sql'), 'utf8')
+const MIGRATION_0002 = readFileSync(resolve(process.cwd(), 'migrations/0002_plan_pricing.sql'), 'utf8')
+const MIGRATION_0003 = readFileSync(resolve(process.cwd(), 'migrations/0003_orders_and_fulfillment.sql'), 'utf8')
+
+const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003].join('\n')
 
 function createMockD1(): D1Database {
   const sqlite = new DatabaseSync(':memory:')
@@ -950,5 +980,475 @@ describe('Stripe Billing Platform v2', () => {
       body: JSON.stringify({ productId: 'expiry-demo', licenseKey: weekly.key }),
     })
     assert.equal(((await verifyExpired.json()) as { code: string }).code, 'SUBSCRIPTION_EXPIRED')
+  })
+})
+
+describe('Phase H1: Data Foundation & Fulfillment Kernel', () => {
+  it('preserves existing products, plans, licenses, activations, donations, and FKs across 0001 -> 0002 -> 0003 migration', () => {
+    const sqlite = new DatabaseSync(':memory:')
+    sqlite.exec('PRAGMA foreign_keys = ON;')
+    sqlite.exec(MIGRATION_0001)
+    sqlite.exec(MIGRATION_0002)
+
+    sqlite.exec(`
+      INSERT INTO products (id, name, kind, key_prefix, stripe_product_id)
+      VALUES ('app-x', 'App X', 'license', 'APPX', 'prod_appx');
+      INSERT INTO products (id, name, kind, key_prefix)
+      VALUES ('tip-jar', 'Tip Jar', 'donation', 'TIP');
+      INSERT INTO plans (id, product_id, code, name, mode, stripe_price_id, unit_amount, currency)
+      VALUES ('app-x:pro', 'app-x', 'pro', 'Pro', 'payment', 'price_pro', 1900, 'usd');
+      INSERT INTO licenses (key, product_id, plan_id, plan_code, email, mode)
+      VALUES ('APPX-1111-2222', 'app-x', 'app-x:pro', 'pro', 'buyer@example.com', 'payment');
+      INSERT INTO license_activations (id, license_key, instance_id, instance_name)
+      VALUES ('act-1', 'APPX-1111-2222', 'mac-1', 'MacBook');
+      INSERT INTO donations (stripe_session_id, product_id, plan_code, email, mode, amount_total, currency)
+      VALUES ('cs_tip_1', 'tip-jar', 'coffee', 'fan@example.com', 'payment', 500, 'usd');
+    `)
+
+    sqlite.exec(MIGRATION_0003)
+
+    const fkErrors = sqlite.prepare('PRAGMA foreign_key_check').all()
+    assert.equal(fkErrors.length, 0)
+
+    const prod = sqlite
+      .prepare('SELECT id, kind, send_buyer_email, fulfillment_webhook_url FROM products WHERE id = ?')
+      .get('app-x') as { id: string; kind: string; send_buyer_email: number; fulfillment_webhook_url: string | null }
+    assert.equal(prod.id, 'app-x')
+    assert.equal(prod.kind, 'license')
+    assert.equal(prod.send_buyer_email, 1)
+    assert.equal(prod.fulfillment_webhook_url, null)
+
+    const plan = sqlite.prepare('SELECT id, unit_amount FROM plans WHERE id = ?').get('app-x:pro') as {
+      id: string
+      unit_amount: number
+    }
+    assert.equal(plan.unit_amount, 1900)
+
+    const lic = sqlite.prepare('SELECT key, product_id FROM licenses WHERE key = ?').get('APPX-1111-2222') as {
+      key: string
+      product_id: string
+    }
+    assert.equal(lic.product_id, 'app-x')
+
+    const act = sqlite.prepare('SELECT id, license_key FROM license_activations WHERE id = ?').get('act-1') as {
+      id: string
+      license_key: string
+    }
+    assert.equal(act.license_key, 'APPX-1111-2222')
+
+    const don = sqlite.prepare('SELECT stripe_session_id, amount_total FROM donations WHERE stripe_session_id = ?').get('cs_tip_1') as {
+      stripe_session_id: string
+      amount_total: number
+    }
+    assert.equal(don.amount_total, 500)
+
+    // Verify FK enforcement remains intact after table rebuild
+    assert.throws(() => {
+      sqlite
+        .prepare(
+          `INSERT INTO plans (id, product_id, code, name, mode) VALUES ('orphan:p', 'missing-prod', 'p', 'P', 'payment')`,
+        )
+        .run()
+    })
+  })
+
+  it('creates and updates digital products and enforces idempotent orders & queries', async () => {
+    const db = createMockD1()
+    const masterKey = 'h1-test-master-key-32-bytes-minimum'
+    const encSecret = await encryptProjectSecret('whsec_proj_secret_123', masterKey)
+
+    await createProduct(db, {
+      id: 'shopanything',
+      name: 'ShopAnything',
+      kind: 'digital',
+      send_buyer_email: 0,
+      fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      fulfillment_secret_enc: encSecret,
+      fulfillment_redirect_url: 'https://shopanything.fwqaaq.com/success?session_id={CHECKOUT_SESSION_ID}',
+    })
+
+    const created = await getProduct(db, 'shopanything')
+    assert.ok(created)
+    assert.equal(created.kind, 'digital')
+    assert.equal(created.send_buyer_email, 0)
+    assert.equal(created.fulfillment_webhook_url, 'https://shopanything.fwqaaq.com/api/billing/webhook')
+    assert.equal(created.fulfillment_secret_enc, encSecret)
+    assert.equal(
+      created.fulfillment_redirect_url,
+      'https://shopanything.fwqaaq.com/success?session_id={CHECKOUT_SESSION_ID}',
+    )
+
+    // Default send_buyer_email when omitted should be 1
+    await createProduct(db, {
+      id: 'digital-default',
+      name: 'Digital Default',
+      kind: 'digital',
+    })
+    const defaultProd = await getProduct(db, 'digital-default')
+    assert.equal(defaultProd?.send_buyer_email, 1)
+
+    await updateProduct(db, 'digital-default', ['send_buyer_email'], [0])
+    assert.equal((await getProduct(db, 'digital-default'))?.send_buyer_email, 0)
+
+    await createPlan(db, {
+      id: 'shopanything:tier-1900',
+      product_id: 'shopanything',
+      code: 'tier-1900',
+      name: 'Digital Tier $19',
+      mode: 'payment',
+      stripe_price_id: 'price_tier_1900',
+      unit_amount: 1900,
+      currency: 'usd',
+      entitlements: ['download'],
+    })
+
+    // Idempotent order insertion by stripe_session_id
+    const first = await insertOrderIdempotent(db, {
+      productId: 'shopanything',
+      planId: 'shopanything:tier-1900',
+      planCode: 'tier-1900',
+      kind: 'digital',
+      mode: 'payment',
+      status: 'paid',
+      fulfillmentStatus: 'pending',
+      email: 'Buyer@Example.com ',
+      clientReferenceId: 'user_42',
+      externalItemId: 'wlop-2026',
+      externalItemName: 'WLOP 2026 Collection',
+      quantity: 1,
+      amountSubtotal: 1900,
+      amountTotal: 1520,
+      currency: 'usd',
+      entitlements: ['download'],
+      metadata: { category: 'artbook' },
+      stripeSessionId: 'cs_digital_1',
+      stripePaymentIntentId: 'pi_digital_1',
+      stripeCustomerId: 'cus_digital_1',
+      stripeSubId: 'sub_digital_1',
+    })
+    assert.equal(first.created, true)
+    assert.equal(first.order.email, 'buyer@example.com')
+
+    const duplicate = await insertOrderIdempotent(db, {
+      productId: 'shopanything',
+      planId: 'shopanything:tier-1900',
+      planCode: 'tier-1900',
+      kind: 'digital',
+      mode: 'payment',
+      email: 'other@example.com',
+      entitlements: [],
+      stripeSessionId: 'cs_digital_1',
+    })
+    assert.equal(duplicate.created, false)
+    assert.equal(duplicate.order.id, first.order.id)
+
+    const allOrders = await listOrders(db, { productId: 'shopanything', limit: 20 })
+    assert.equal(allOrders.length, 1)
+
+    assert.equal((await getOrderBySession(db, 'cs_digital_1'))?.id, first.order.id)
+    assert.equal((await getOrderByPaymentIntent(db, 'pi_digital_1'))?.id, first.order.id)
+    assert.equal((await getOrderBySubId(db, 'sub_digital_1'))?.id, first.order.id)
+
+    await updateOrderStatusByPaymentIntent(db, 'pi_digital_1', {
+      status: 'partially_refunded',
+      amountRefunded: 500,
+    })
+    const afterRefund = await getOrderBySession(db, 'cs_digital_1')
+    assert.equal(afterRefund?.status, 'partially_refunded')
+    assert.equal(afterRefund?.amount_refunded, 500)
+
+    await updateOrderStatusBySubId(db, 'sub_digital_1', {
+      status: 'past_due',
+      currentPeriodEnd: '2027-01-01T00:00:00.000Z',
+      cancelAtPeriodEnd: 1,
+    })
+    const afterSub = await getOrderBySubId(db, 'sub_digital_1')
+    assert.equal(afterSub?.status, 'past_due')
+    assert.equal(afterSub?.current_period_end, '2027-01-01T00:00:00.000Z')
+    assert.equal(afterSub?.cancel_at_period_end, 1)
+  })
+
+  it('enforces deterministic event_id deduplication and lease mutex on fulfillment_deliveries', async () => {
+    const db = createMockD1()
+    await createProduct(db, {
+      id: 'shopanything',
+      name: 'ShopAnything',
+      kind: 'digital',
+    })
+    await createPlan(db, {
+      id: 'shopanything:tier-1900',
+      product_id: 'shopanything',
+      code: 'tier-1900',
+      name: 'Digital Tier $19',
+      mode: 'payment',
+      stripe_price_id: 'price_tier_1900',
+      entitlements: ['artbook'],
+    })
+    const { order } = await insertOrderIdempotent(db, {
+      productId: 'shopanything',
+      planId: 'shopanything:tier-1900',
+      planCode: 'tier-1900',
+      kind: 'digital',
+      mode: 'payment',
+      email: 'buyer@example.com',
+      entitlements: [],
+      stripeSessionId: 'cs_lease_1',
+    })
+
+    const eventId = buildFulfillmentEventId('order.fulfilled', order.id)
+    assert.equal(eventId, `fulfill:${order.id}`)
+
+    const ins1 = await insertFulfillmentDelivery(db, {
+      eventId,
+      orderId: order.id,
+      productId: 'shopanything',
+      eventType: 'order.fulfilled',
+      targetUrl: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      payloadJson: '{"ok":true}',
+    })
+    assert.equal(ins1.created, true)
+
+    const ins2 = await insertFulfillmentDelivery(db, {
+      eventId,
+      orderId: order.id,
+      productId: 'shopanything',
+      eventType: 'order.fulfilled',
+      targetUrl: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      payloadJson: '{"ok":false}',
+    })
+    assert.equal(ins2.created, false)
+    assert.equal(ins2.delivery.payload_json, '{"ok":true}')
+
+    // Worker 1 claims lease at t=1000 for 15s (locked_until=1015)
+    const claim1 = await claimFulfillmentDelivery(db, eventId, 1000, 15)
+    assert.ok(claim1)
+    assert.equal(claim1.attempt_count, 1)
+    assert.equal(claim1.locked_until, 1015)
+
+    // Worker 2 cannot claim while lease is active (t=1010 < 1015)
+    const claim2 = await claimFulfillmentDelivery(db, eventId, 1010, 15)
+    assert.equal(claim2, null)
+
+    // Once lease expires (t=1015), another worker can reclaim
+    const claim3 = await claimFulfillmentDelivery(db, eventId, 1015, 15)
+    assert.ok(claim3)
+    assert.equal(claim3.attempt_count, 2)
+
+    const listed = await listFulfillmentDeliveries(db, { orderId: order.id, limit: 10 })
+    assert.equal(listed.length, 1)
+  })
+
+  it('validates SSRF webhook URLs, AES-GCM secret roundtrip, HMAC signing, and Bearer verification', async () => {
+    // Allowed public HTTPS URLs
+    assert.equal(
+      validateFulfillmentWebhookUrl('https://shopanything.fwqaaq.com/api/billing/webhook'),
+      'https://shopanything.fwqaaq.com/api/billing/webhook',
+    )
+    assert.equal(
+      validateFulfillmentWebhookUrl('https://example.com:8443/hook?v=1'),
+      'https://example.com:8443/hook?v=1',
+    )
+
+    // Blocked URLs (non-HTTPS, loopback, RFC1918, link-local metadata, IPv6 local, .internal/.local)
+    const blocked = [
+      'http://shopanything.fwqaaq.com/api/billing/webhook',
+      'https://localhost/webhook',
+      'https://127.0.0.1/webhook',
+      'https://127.0.1.1/webhook',
+      'https://10.0.0.5/webhook',
+      'https://172.16.0.1/webhook',
+      'https://172.31.255.254/webhook',
+      'https://192.168.1.10/webhook',
+      'https://169.254.169.254/latest/meta-data',
+      'https://[::1]/webhook',
+      'https://[fe80::1]/webhook',
+      'https://[fc00::1]/webhook',
+      'https://[fd12:3456::1]/webhook',
+      'https://[::ffff:127.0.0.1]/webhook',
+      'https://billing.internal/webhook',
+      'https://my-app.local/webhook',
+      'https://user:pass@example.com/webhook',
+      'not-a-url',
+    ]
+    for (const url of blocked) {
+      assert.equal(validateFulfillmentWebhookUrl(url), null, `Expected blocked URL: ${url}`)
+    }
+
+    // AES-256-GCM encryption/decryption roundtrip
+    const masterKey = 'super-strong-master-key-for-h1-test'
+    const plaintext = 'whsec_test_project_secret_abcdef'
+    const enc1 = await encryptProjectSecret(plaintext, masterKey)
+    const enc2 = await encryptProjectSecret(plaintext, masterKey)
+    assert.notEqual(enc1, enc2, 'Distinct random IVs should produce distinct ciphertexts')
+    assert.equal(await decryptProjectSecret(enc1, masterKey), plaintext)
+    assert.equal(await decryptProjectSecret(enc2, masterKey), plaintext)
+
+    await assert.rejects(() => decryptProjectSecret(enc1, 'wrong-master-key'))
+    const tamperedEnc = enc1.slice(0, -4) + (enc1.endsWith('AAAA') ? 'BBBB' : 'AAAA')
+    await assert.rejects(() => decryptProjectSecret(tamperedEnc, masterKey))
+
+    // HMAC-SHA256 signing & verification
+    const rawBody = JSON.stringify({ eventId: 'fulfill:ord_1', event: 'order.fulfilled' })
+    const nowSec = 1765900000
+    const sigHeader = await signFulfillmentWebhook(plaintext, rawBody, nowSec)
+    assert.match(sigHeader, /^t=1765900000,v1=[0-9a-f]{64}$/)
+
+    assert.equal(
+      await verifyFulfillmentWebhookSignature(plaintext, rawBody, sigHeader, { nowSec }),
+      true,
+    )
+    assert.equal(
+      await verifyFulfillmentWebhookSignature(plaintext, `${rawBody} `, sigHeader, { nowSec }),
+      false,
+    )
+    assert.equal(
+      await verifyFulfillmentWebhookSignature('wrong_secret', rawBody, sigHeader, { nowSec }),
+      false,
+    )
+    assert.equal(
+      await verifyFulfillmentWebhookSignature(plaintext, rawBody, sigHeader, { nowSec: nowSec + 600 }),
+      false,
+    )
+
+    // Constant-time Bearer secret verification
+    assert.equal(verifyBearerSecret(`Bearer ${plaintext}`, plaintext), true)
+    assert.equal(verifyBearerSecret(`bearer ${plaintext}`, plaintext), true)
+    assert.equal(verifyBearerSecret('Bearer wrong', plaintext), false)
+    assert.equal(verifyBearerSecret(plaintext, plaintext), false)
+    assert.equal(verifyBearerSecret(undefined, plaintext), false)
+  })
+
+  it('delivers fulfillment webhook via mock fetch, signs headers, updates delivery & order status on failure and retry success', async () => {
+    const db = createMockD1()
+    const masterKey = 'master-key-delivery-test'
+    const projectSecret = 'whsec_shopanything_secret'
+    const encSecret = await encryptProjectSecret(projectSecret, masterKey)
+
+    await createProduct(db, {
+      id: 'shopanything',
+      name: 'ShopAnything',
+      kind: 'digital',
+      send_buyer_email: 0,
+      fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      fulfillment_secret_enc: encSecret,
+    })
+    await createPlan(db, {
+      id: 'shopanything:tier-1900',
+      product_id: 'shopanything',
+      code: 'tier-1900',
+      name: 'Digital Tier $19',
+      mode: 'payment',
+      stripe_price_id: 'price_tier_1900',
+      unit_amount: 1900,
+      currency: 'usd',
+      entitlements: ['artbook'],
+    })
+    const { order } = await insertOrderIdempotent(db, {
+      productId: 'shopanything',
+      planId: 'shopanything:tier-1900',
+      planCode: 'tier-1900',
+      kind: 'digital',
+      mode: 'payment',
+      status: 'paid',
+      fulfillmentStatus: 'pending',
+      email: 'buyer@example.com',
+      externalItemId: 'wlop-2026-collection',
+      externalItemName: 'WLOP 2026 合集',
+      quantity: 1,
+      amountSubtotal: 1900,
+      amountTotal: 1520,
+      currency: 'usd',
+      entitlements: ['artbook'],
+      metadata: { category: 'artbook' },
+      stripeSessionId: 'cs_deliver_1',
+    })
+    const product = (await getProduct(db, 'shopanything'))!
+
+    // 1. Downstream returns 503 -> delivery marked failed, order fulfillment_status = 'failed'
+    const failRes = await enqueueAndDeliverFulfillment(db, {
+      product,
+      order,
+      eventType: 'order.fulfilled',
+      planName: 'Digital Tier $19',
+      masterKey,
+      nowSec: 1765900000,
+      fetchImpl: async () => new Response('upstream unavailable', { status: 503 }),
+    })
+    assert.equal(failRes.status, 'failed')
+    assert.equal(failRes.httpStatus, 503)
+
+    const failedDelivery = await getFulfillmentDelivery(db, failRes.eventId)
+    assert.equal(failedDelivery?.status, 'failed')
+    assert.equal(failedDelivery?.last_http_status, 503)
+    assert.match(failedDelivery?.last_error ?? '', /503/)
+    assert.equal(failedDelivery?.locked_until, null)
+    assert.equal((await getOrderBySession(db, 'cs_deliver_1'))?.fulfillment_status, 'failed')
+
+    // 2. Retry succeeds -> verifies headers, redirect: 'error', payload items, and status updates
+    let capturedUrl = ''
+    let capturedInit: RequestInit | undefined
+    const okRes = await enqueueAndDeliverFulfillment(db, {
+      product,
+      order,
+      eventType: 'order.fulfilled',
+      planName: 'Digital Tier $19',
+      masterKey,
+      nowSec: 1765900010,
+      fetchImpl: async (input, init) => {
+        capturedUrl = typeof input === 'string' ? input : input.toString()
+        capturedInit = init
+        return new Response(JSON.stringify({ received: true }), { status: 200 })
+      },
+    })
+
+    assert.equal(okRes.status, 'delivered')
+    assert.equal(okRes.httpStatus, 200)
+    assert.equal(capturedUrl, 'https://shopanything.fwqaaq.com/api/billing/webhook')
+    assert.equal(capturedInit?.redirect, 'error')
+    assert.equal(capturedInit?.method, 'POST')
+
+    const headers = capturedInit?.headers as Record<string, string>
+    assert.equal(headers['X-Stripe-V2-Event-Id'], `fulfill:${order.id}`)
+    const rawBody = String(capturedInit?.body ?? '')
+    assert.equal(
+      await verifyFulfillmentWebhookSignature(projectSecret, rawBody, headers['X-Stripe-V2-Signature'], {
+        nowSec: 1765900010,
+      }),
+      true,
+    )
+
+    const parsedBody = JSON.parse(rawBody) as {
+      eventId: string
+      event: string
+      order: {
+        id: string
+        items: Array<{ externalItemId: string | null; planCode: string; quantity: number }>
+      }
+    }
+    assert.equal(parsedBody.eventId, `fulfill:${order.id}`)
+    assert.equal(parsedBody.event, 'order.fulfilled')
+    assert.equal(parsedBody.order.id, order.id)
+    assert.equal(parsedBody.order.items.length, 1)
+    assert.equal(parsedBody.order.items[0]?.externalItemId, 'wlop-2026-collection')
+    assert.equal(parsedBody.order.items[0]?.planCode, 'tier-1900')
+
+    const deliveredOrder = await getOrderBySession(db, 'cs_deliver_1')
+    assert.equal(deliveredOrder?.fulfillment_status, 'delivered')
+    assert.ok(deliveredOrder?.fulfilled_at)
+
+    // 3. Re-enqueuing same eventId is an idempotent no-op without calling fetch
+    let called = false
+    const noopRes = await enqueueAndDeliverFulfillment(db, {
+      product,
+      order: deliveredOrder!,
+      eventType: 'order.fulfilled',
+      masterKey,
+      fetchImpl: async () => {
+        called = true
+        return new Response('ok', { status: 200 })
+      },
+    })
+    assert.equal(noopRes.status, 'already_delivered')
+    assert.equal(called, false)
   })
 })

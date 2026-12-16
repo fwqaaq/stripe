@@ -1,8 +1,26 @@
-export type ProductKind = 'license' | 'donation'
+export type ProductKind = 'license' | 'digital' | 'donation'
 export type CheckoutMode = 'payment' | 'subscription'
 export type BillingInterval = 'day' | 'week' | 'month' | 'year'
 export type LicenseStatus = 'active' | 'past_due' | 'revoked' | 'refunded' | 'expired'
 export type DonationStatus = 'active' | 'refunded' | 'cancelled'
+export type OrderStatus =
+  | 'paid'
+  | 'past_due'
+  | 'partially_refunded'
+  | 'refunded'
+  | 'disputed'
+  | 'expired'
+export type FulfillmentStatus = 'not_applicable' | 'pending' | 'delivered' | 'failed'
+export type FulfillmentDeliveryStatus = 'pending' | 'delivered' | 'failed'
+export type FulfillmentEventType =
+  | 'order.fulfilled'
+  | 'order.partially_refunded'
+  | 'order.refunded'
+  | 'order.disputed'
+  | 'subscription.renewed'
+  | 'subscription.past_due'
+  | 'subscription.updated'
+  | 'subscription.expired'
 
 export type LicenseVerifyCode =
   | 'OK'
@@ -30,6 +48,7 @@ export type Bindings = {
   RESEND_FROM?: string
   ADMIN_SECRET: string
   SUPPORT_EMAIL: string
+  FULFILLMENT_MASTER_KEY?: string
 }
 
 export interface Product {
@@ -43,6 +62,10 @@ export interface Product {
   max_activations: number | null
   activation_redirect_template: string | null
   stripe_product_id: string | null
+  send_buyer_email: 0 | 1
+  fulfillment_webhook_url: string | null
+  fulfillment_secret_enc: string | null
+  fulfillment_redirect_url: string | null
   active: 0 | 1
   created_at: string
   updated_at: string
@@ -125,6 +148,10 @@ export type CreateProductInput = {
   max_activations?: number | null
   activation_redirect_template?: string | null
   stripe_product_id?: string | null
+  send_buyer_email?: 0 | 1
+  fulfillment_webhook_url?: string | null
+  fulfillment_secret_enc?: string | null
+  fulfillment_redirect_url?: string | null
 }
 
 export type CreatePlanInput = {
@@ -172,4 +199,135 @@ export type NewDonation = {
   mode: CheckoutMode
   amountTotal: number | null
   currency: string | null
+}
+
+export interface Order {
+  id: string
+  product_id: string
+  plan_id: string | null
+  plan_code: string
+  kind: ProductKind
+  mode: CheckoutMode
+  status: OrderStatus
+  fulfillment_status: FulfillmentStatus
+  email: string
+  client_reference_id: string | null
+  external_item_id: string | null
+  external_item_name: string | null
+  quantity: number
+  amount_subtotal: number | null
+  amount_total: number | null
+  amount_refunded: number
+  currency: string | null
+  entitlements: string
+  metadata_json: string
+  stripe_session_id: string | null
+  stripe_payment_intent_id: string | null
+  stripe_customer_id: string | null
+  stripe_sub_id: string | null
+  license_key: string | null
+  current_period_end: string | null
+  cancel_at_period_end: 0 | 1
+  fulfilled_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type NewOrder = {
+  id?: string
+  productId: string
+  planId: string | null
+  planCode: string
+  kind: ProductKind
+  mode: CheckoutMode
+  status?: OrderStatus
+  fulfillmentStatus?: FulfillmentStatus
+  email: string
+  clientReferenceId?: string | null
+  externalItemId?: string | null
+  externalItemName?: string | null
+  quantity?: number
+  amountSubtotal?: number | null
+  amountTotal?: number | null
+  amountRefunded?: number
+  currency?: string | null
+  entitlements: string[]
+  metadata?: Record<string, unknown>
+  stripeSessionId: string | null
+  stripePaymentIntentId?: string | null
+  stripeCustomerId?: string | null
+  stripeSubId?: string | null
+  licenseKey?: string | null
+  currentPeriodEnd?: string | null
+  cancelAtPeriodEnd?: 0 | 1
+  fulfilledAt?: string | null
+}
+
+export interface FulfillmentDelivery {
+  event_id: string
+  order_id: string
+  product_id: string
+  event_type: FulfillmentEventType
+  target_url: string
+  payload_json: string
+  status: FulfillmentDeliveryStatus
+  attempt_count: number
+  last_http_status: number | null
+  last_error: string | null
+  locked_until: number | null
+  delivered_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type NewFulfillmentDelivery = {
+  eventId: string
+  orderId: string
+  productId: string
+  eventType: FulfillmentEventType
+  targetUrl: string
+  payloadJson: string
+  status?: FulfillmentDeliveryStatus
+}
+
+export interface FulfillmentOrderItem {
+  externalItemId: string | null
+  externalItemName: string | null
+  planCode: string
+  quantity: number
+  amountSubtotal: number | null
+}
+
+export interface FulfillmentOrderPayload {
+  id: string
+  sessionId: string | null
+  productId: string
+  planCode: string
+  planName: string | null
+  kind: ProductKind
+  mode: CheckoutMode
+  status: OrderStatus
+  email: string
+  clientReferenceId: string | null
+  externalItemId: string | null
+  externalItemName: string | null
+  quantity: number
+  amountSubtotal: number | null
+  amountTotal: number | null
+  amountRefunded: number
+  currency: string | null
+  entitlements: string[]
+  metadata: Record<string, unknown>
+  items: FulfillmentOrderItem[]
+  stripeSubId: string | null
+  currentPeriodEnd: string | null
+  cancelAtPeriodEnd: boolean
+  fulfilledAt: string | null
+}
+
+export interface FulfillmentWebhookPayload {
+  eventId: string
+  event: FulfillmentEventType
+  occurredAt: string
+  order: FulfillmentOrderPayload
 }

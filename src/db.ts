@@ -3,11 +3,18 @@ import type {
   CreateProductInput,
   Donation,
   DonationStatus,
+  FulfillmentDelivery,
+  FulfillmentDeliveryStatus,
+  FulfillmentStatus,
   License,
   LicenseActivation,
   LicenseStatus,
   NewDonation,
+  NewFulfillmentDelivery,
   NewLicense,
+  NewOrder,
+  Order,
+  OrderStatus,
   Plan,
   Product,
 } from './types.ts'
@@ -38,8 +45,9 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
     .prepare(
       `INSERT INTO products (
         id, name, kind, key_prefix, allowed_origins, from_name,
-        support_email, max_activations, activation_redirect_template, stripe_product_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        support_email, max_activations, activation_redirect_template, stripe_product_id,
+        send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, fulfillment_redirect_url
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.id,
@@ -52,6 +60,10 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
       input.max_activations ?? null,
       input.activation_redirect_template ?? null,
       input.stripe_product_id ?? null,
+      input.send_buyer_email ?? 1,
+      input.fulfillment_webhook_url ?? null,
+      input.fulfillment_secret_enc ?? null,
+      input.fulfillment_redirect_url ?? null,
     )
     .run()
 }
@@ -559,4 +571,406 @@ export async function recordWebhookEvent(
     .prepare('INSERT OR IGNORE INTO webhook_events (event_id, event_type) VALUES (?, ?)')
     .bind(eventId, eventType)
     .run()
+}
+
+// ── Orders ───────────────────────────────────────────────────────────────────
+
+function generateOrderId(): string {
+  return `ord_${crypto.randomUUID().replace(/-/g, '')}`
+}
+
+export async function getOrderById(db: D1Database, id: string): Promise<Order | null> {
+  return db.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<Order>()
+}
+
+export async function getOrderBySession(
+  db: D1Database,
+  stripeSessionId: string,
+): Promise<Order | null> {
+  return db
+    .prepare('SELECT * FROM orders WHERE stripe_session_id = ?')
+    .bind(stripeSessionId)
+    .first<Order>()
+}
+
+export async function getOrderByPaymentIntent(
+  db: D1Database,
+  paymentIntentId: string,
+): Promise<Order | null> {
+  return db
+    .prepare('SELECT * FROM orders WHERE stripe_payment_intent_id = ? ORDER BY created_at DESC LIMIT 1')
+    .bind(paymentIntentId)
+    .first<Order>()
+}
+
+export async function getOrderBySubId(db: D1Database, stripeSubId: string): Promise<Order | null> {
+  return db
+    .prepare('SELECT * FROM orders WHERE stripe_sub_id = ? ORDER BY created_at DESC LIMIT 1')
+    .bind(stripeSubId)
+    .first<Order>()
+}
+
+export async function insertOrderIdempotent(
+  db: D1Database,
+  order: NewOrder,
+): Promise<{ order: Order; created: boolean }> {
+  const id = order.id ?? generateOrderId()
+  const email = order.email.trim().toLowerCase()
+  const status = order.status ?? 'paid'
+  const fulfillmentStatus = order.fulfillmentStatus ?? 'not_applicable'
+  const quantity = order.quantity ?? 1
+  const amountRefunded = order.amountRefunded ?? 0
+  const entitlementsJson = JSON.stringify(order.entitlements)
+  const metadataJson = JSON.stringify(order.metadata ?? {})
+  const cancelAtPeriodEnd = order.cancelAtPeriodEnd ?? 0
+
+  const result = await db
+    .prepare(
+      `INSERT OR IGNORE INTO orders (
+        id, product_id, plan_id, plan_code, kind, mode, status, fulfillment_status,
+        email, client_reference_id, external_item_id, external_item_name, quantity,
+        amount_subtotal, amount_total, amount_refunded, currency,
+        entitlements, metadata_json,
+        stripe_session_id, stripe_payment_intent_id, stripe_customer_id, stripe_sub_id,
+        license_key, current_period_end, cancel_at_period_end, fulfilled_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      order.productId,
+      order.planId,
+      order.planCode,
+      order.kind,
+      order.mode,
+      status,
+      fulfillmentStatus,
+      email,
+      order.clientReferenceId ?? null,
+      order.externalItemId ?? null,
+      order.externalItemName ?? null,
+      quantity,
+      order.amountSubtotal ?? null,
+      order.amountTotal ?? null,
+      amountRefunded,
+      order.currency ?? null,
+      entitlementsJson,
+      metadataJson,
+      order.stripeSessionId,
+      order.stripePaymentIntentId ?? null,
+      order.stripeCustomerId ?? null,
+      order.stripeSubId ?? null,
+      order.licenseKey ?? null,
+      order.currentPeriodEnd ?? null,
+      cancelAtPeriodEnd,
+      order.fulfilledAt ?? null,
+    )
+    .run()
+
+  if (result.meta.changes > 0) {
+    const inserted = await getOrderById(db, id)
+    if (!inserted) {
+      throw new Error(`Inserted order ${id} could not be read back`)
+    }
+    return { order: inserted, created: true }
+  }
+
+  if (order.stripeSessionId) {
+    const existing = await getOrderBySession(db, order.stripeSessionId)
+    if (existing) {
+      return { order: existing, created: false }
+    }
+  }
+
+  const byId = await getOrderById(db, id)
+  if (!byId) {
+    throw new Error(`Order conflict for ${order.stripeSessionId ?? id} could not be resolved`)
+  }
+  return { order: byId, created: false }
+}
+
+export async function listOrders(
+  db: D1Database,
+  filters: {
+    productId?: string
+    email?: string
+    status?: OrderStatus
+    fulfillmentStatus?: FulfillmentStatus
+    limit: number
+  },
+): Promise<Order[]> {
+  let sql = 'SELECT * FROM orders WHERE 1=1'
+  const params: unknown[] = []
+
+  if (filters.productId) {
+    sql += ' AND product_id = ?'
+    params.push(filters.productId)
+  }
+  if (filters.email) {
+    sql += ' AND email = ?'
+    params.push(filters.email.trim().toLowerCase())
+  }
+  if (filters.status) {
+    sql += ' AND status = ?'
+    params.push(filters.status)
+  }
+  if (filters.fulfillmentStatus) {
+    sql += ' AND fulfillment_status = ?'
+    params.push(filters.fulfillmentStatus)
+  }
+
+  sql += ' ORDER BY created_at DESC LIMIT ?'
+  params.push(filters.limit)
+
+  const { results } = await db.prepare(sql).bind(...params).all<Order>()
+  return results
+}
+
+export async function updateOrderStatus(
+  db: D1Database,
+  orderId: string,
+  patch: {
+    status?: OrderStatus
+    fulfillmentStatus?: FulfillmentStatus
+    amountRefunded?: number
+    currentPeriodEnd?: string | null
+    cancelAtPeriodEnd?: 0 | 1
+    fulfilledAt?: string | null
+  },
+): Promise<number> {
+  const fields: string[] = []
+  const values: unknown[] = []
+
+  if (patch.status !== undefined) {
+    fields.push('status = ?')
+    values.push(patch.status)
+  }
+  if (patch.fulfillmentStatus !== undefined) {
+    fields.push('fulfillment_status = ?')
+    values.push(patch.fulfillmentStatus)
+  }
+  if (patch.amountRefunded !== undefined) {
+    fields.push('amount_refunded = ?')
+    values.push(patch.amountRefunded)
+  }
+  if (patch.currentPeriodEnd !== undefined) {
+    fields.push('current_period_end = ?')
+    values.push(patch.currentPeriodEnd)
+  }
+  if (patch.cancelAtPeriodEnd !== undefined) {
+    fields.push('cancel_at_period_end = ?')
+    values.push(patch.cancelAtPeriodEnd)
+  }
+  if (patch.fulfilledAt !== undefined) {
+    fields.push('fulfilled_at = ?')
+    values.push(patch.fulfilledAt)
+  }
+
+  if (fields.length === 0) return 0
+  fields.push("updated_at = datetime('now')")
+
+  const sql = `UPDATE orders SET ${fields.join(', ')} WHERE id = ?`
+  const result = await db.prepare(sql).bind(...values, orderId).run()
+  return result.meta.changes
+}
+
+export async function updateOrderFulfillmentStatus(
+  db: D1Database,
+  orderId: string,
+  fulfillmentStatus: FulfillmentStatus,
+  fulfilledAt?: string | null,
+): Promise<number> {
+  return updateOrderStatus(db, orderId, {
+    fulfillmentStatus,
+    ...(fulfilledAt !== undefined ? { fulfilledAt } : {}),
+  })
+}
+
+export async function updateOrderStatusByPaymentIntent(
+  db: D1Database,
+  paymentIntentId: string,
+  patch: { status: OrderStatus; amountRefunded?: number },
+): Promise<number> {
+  const fields: string[] = ['status = ?']
+  const values: unknown[] = [patch.status]
+
+  if (patch.amountRefunded !== undefined) {
+    fields.push('amount_refunded = ?')
+    values.push(patch.amountRefunded)
+  }
+
+  fields.push("updated_at = datetime('now')")
+  const sql = `UPDATE orders SET ${fields.join(', ')} WHERE stripe_payment_intent_id = ?`
+  const result = await db.prepare(sql).bind(...values, paymentIntentId).run()
+  return result.meta.changes
+}
+
+export async function updateOrderStatusBySubId(
+  db: D1Database,
+  stripeSubId: string,
+  patch: {
+    status?: OrderStatus
+    currentPeriodEnd?: string | null
+    cancelAtPeriodEnd?: 0 | 1
+  },
+): Promise<number> {
+  const fields: string[] = []
+  const values: unknown[] = []
+
+  if (patch.status !== undefined) {
+    fields.push('status = ?')
+    values.push(patch.status)
+  }
+  if (patch.currentPeriodEnd !== undefined) {
+    fields.push('current_period_end = ?')
+    values.push(patch.currentPeriodEnd)
+  }
+  if (patch.cancelAtPeriodEnd !== undefined) {
+    fields.push('cancel_at_period_end = ?')
+    values.push(patch.cancelAtPeriodEnd)
+  }
+
+  if (fields.length === 0) return 0
+  fields.push("updated_at = datetime('now')")
+
+  const sql = `UPDATE orders SET ${fields.join(', ')} WHERE stripe_sub_id = ?`
+  const result = await db.prepare(sql).bind(...values, stripeSubId).run()
+  return result.meta.changes
+}
+
+// ── Fulfillment Deliveries ───────────────────────────────────────────────────
+
+export async function getFulfillmentDelivery(
+  db: D1Database,
+  eventId: string,
+): Promise<FulfillmentDelivery | null> {
+  return db
+    .prepare('SELECT * FROM fulfillment_deliveries WHERE event_id = ?')
+    .bind(eventId)
+    .first<FulfillmentDelivery>()
+}
+
+export async function insertFulfillmentDelivery(
+  db: D1Database,
+  input: NewFulfillmentDelivery,
+): Promise<{ delivery: FulfillmentDelivery; created: boolean }> {
+  const result = await db
+    .prepare(
+      `INSERT OR IGNORE INTO fulfillment_deliveries (
+        event_id, order_id, product_id, event_type, target_url, payload_json, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      input.eventId,
+      input.orderId,
+      input.productId,
+      input.eventType,
+      input.targetUrl,
+      input.payloadJson,
+      input.status ?? 'pending',
+    )
+    .run()
+
+  const delivery = await getFulfillmentDelivery(db, input.eventId)
+  if (!delivery) {
+    throw new Error(`Fulfillment delivery ${input.eventId} could not be read back`)
+  }
+  return { delivery, created: result.meta.changes > 0 }
+}
+
+export async function claimFulfillmentDelivery(
+  db: D1Database,
+  eventId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  leaseSeconds = 15,
+): Promise<FulfillmentDelivery | null> {
+  const lockedUntil = nowSec + Math.max(1, Math.trunc(leaseSeconds))
+  const result = await db
+    .prepare(
+      `UPDATE fulfillment_deliveries
+       SET locked_until = ?,
+           attempt_count = attempt_count + 1,
+           updated_at = datetime('now')
+       WHERE event_id = ?
+         AND status != 'delivered'
+         AND (locked_until IS NULL OR locked_until <= ?)`,
+    )
+    .bind(lockedUntil, eventId, nowSec)
+    .run()
+
+  if (result.meta.changes === 0) return null
+  return getFulfillmentDelivery(db, eventId)
+}
+
+export async function markFulfillmentDeliveryResult(
+  db: D1Database,
+  eventId: string,
+  outcome: {
+    delivered: boolean
+    httpStatus: number | null
+    error: string | null
+  },
+): Promise<number> {
+  if (outcome.delivered) {
+    const result = await db
+      .prepare(
+        `UPDATE fulfillment_deliveries
+         SET status = 'delivered',
+             last_http_status = ?,
+             last_error = NULL,
+             locked_until = NULL,
+             delivered_at = COALESCE(delivered_at, datetime('now')),
+             updated_at = datetime('now')
+         WHERE event_id = ?`,
+      )
+      .bind(outcome.httpStatus, eventId)
+      .run()
+    return result.meta.changes
+  }
+
+  const trimmedError = outcome.error ? outcome.error.slice(0, 1000) : null
+  const result = await db
+    .prepare(
+      `UPDATE fulfillment_deliveries
+       SET status = 'failed',
+           last_http_status = ?,
+           last_error = ?,
+           locked_until = NULL,
+           updated_at = datetime('now')
+       WHERE event_id = ?`,
+    )
+    .bind(outcome.httpStatus, trimmedError, eventId)
+    .run()
+  return result.meta.changes
+}
+
+export async function listFulfillmentDeliveries(
+  db: D1Database,
+  filters: {
+    orderId?: string
+    productId?: string
+    status?: FulfillmentDeliveryStatus
+    limit: number
+  },
+): Promise<FulfillmentDelivery[]> {
+  let sql = 'SELECT * FROM fulfillment_deliveries WHERE 1=1'
+  const params: unknown[] = []
+
+  if (filters.orderId) {
+    sql += ' AND order_id = ?'
+    params.push(filters.orderId)
+  }
+  if (filters.productId) {
+    sql += ' AND product_id = ?'
+    params.push(filters.productId)
+  }
+  if (filters.status) {
+    sql += ' AND status = ?'
+    params.push(filters.status)
+  }
+
+  sql += ' ORDER BY updated_at DESC, created_at DESC LIMIT ?'
+  params.push(filters.limit)
+
+  const { results } = await db.prepare(sql).bind(...params).all<FulfillmentDelivery>()
+  return results
 }
