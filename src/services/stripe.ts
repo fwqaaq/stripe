@@ -9,6 +9,7 @@ import {
   insertDonation,
   insertLicense,
   insertOrderIdempotent,
+  markOrderEmailSent,
   updateOrderLicenseKey,
   updateProduct,
 } from '../db.ts'
@@ -414,15 +415,29 @@ export async function fulfillCheckoutSession(
     if (!saved) return { status: 'ignored' }
 
     if (created && product.send_buyer_email !== 0) {
-      schedule(sendDonationEmail(env, { to: email, product, planName }, emailSender))
+      schedule(
+        sendDonationEmail(
+          env,
+          { to: email, product, planName, idempotencyKey: `donation:${order.id}` },
+          emailSender,
+        ),
+      )
     }
     const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
     return { status: 'ready', kind: 'donation', product, planName, donation: saved, order, fulfillment, created }
   }
 
   if (product.kind === 'digital') {
-    if (orderCreated && product.send_buyer_email !== 0) {
-      schedule(sendDigitalOrderEmail(env, { to: email, product, planName, order }, emailSender))
+    if (
+      product.send_buyer_email !== 0 &&
+      !order.email_sent_at &&
+      (orderCreated || (order.status !== 'refunded' && order.status !== 'disputed'))
+    ) {
+      schedule(
+        sendDigitalOrderEmail(env, { to: email, product, planName, order }, emailSender).then(async () => {
+          await markOrderEmailSent(env.DB, order.id)
+        }),
+      )
     }
     const fulfillment = await triggerOrderFulfillmentIfConfigured(env, order, product, planName, options)
     return { status: 'ready', kind: 'digital', product, planName, order, fulfillment, created: orderCreated }
@@ -471,7 +486,7 @@ export async function fulfillCheckoutSession(
     schedule(
       sendLicenseEmail(
         env,
-        { to: email, key: saved.key, product, planName, mode },
+        { to: email, key: saved.key, product, planName, mode, idempotencyKey: `license:${order.id}` },
         emailSender,
       ),
     )

@@ -833,6 +833,18 @@ export async function updateOrderFulfillmentStatus(
   })
 }
 
+export async function markOrderEmailSent(
+  db: D1Database,
+  orderId: string,
+  sentAt = new Date().toISOString(),
+): Promise<number> {
+  const result = await db
+    .prepare(`UPDATE orders SET email_sent_at = ?, updated_at = datetime('now') WHERE id = ?`)
+    .bind(sentAt, orderId)
+    .run()
+  return result.meta.changes
+}
+
 export async function updateOrderStatusByPaymentIntent(
   db: D1Database,
   paymentIntentId: string,

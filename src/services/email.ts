@@ -2,10 +2,39 @@ import type { Bindings, CheckoutMode, Order, Product } from '../types.ts'
 import { formatMoney } from './pricing.ts'
 import { escapeHtml, renderActivationUrl, renderFulfillmentRedirectUrl } from './security.ts'
 
-export type EmailSender = (
-  env: Bindings,
-  message: { from: string; to: string; subject: string; html: string },
-) => Promise<void>
+export type EmailMessage = {
+  from: string
+  to: string
+  subject: string
+  html: string
+  text?: string
+  replyTo?: string
+  idempotencyKey?: string
+}
+
+export type EmailSender = (env: Bindings, message: EmailMessage) => Promise<void>
+
+export interface SendEmailDeps {
+  fetchImpl?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+}
+
+const RETRY_DELAYS_MS = [600, 1500] as const
+
+class NonRetryableEmailError extends Error {}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status >= 500
+}
+
+function resolveReplyTo(env: Bindings, product: Product): string | undefined {
+  const value = (product.support_email ?? env.SUPPORT_EMAIL)?.trim()
+  return value || undefined
+}
 
 function resolveFromAddress(env: Bindings, product: Product): string {
   const displayName = (product.from_name?.trim() || product.name || env.RESEND_FROM_NAME || 'Billing')
@@ -29,19 +58,33 @@ export async function sendLicenseEmail(
     product: Product
     planName: string
     mode: CheckoutMode
+    idempotencyKey?: string
   },
   sender: EmailSender = defaultSendEmail,
 ): Promise<void> {
-  const { to, key, product, planName, mode } = options
+  const { to, key, product, planName, mode, idempotencyKey } = options
   const baseUrl = env.BASE_URL.replace(/\/+$/, '')
   const resendUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}/resend-key`
   const portalUrl = mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null
   const activationUrl = renderActivationUrl(product.activation_redirect_template, key)
+  const supportEmail = product.support_email ?? env.SUPPORT_EMAIL
 
   await sender(env, {
     from: resolveFromAddress(env, product),
     to,
     subject: `Your ${product.name} License Key`,
+    replyTo: resolveReplyTo(env, product),
+    idempotencyKey,
+    text: licenseEmailText({
+      key,
+      email: to,
+      productName: product.name,
+      planName,
+      resendUrl,
+      portalUrl,
+      activationUrl,
+      supportEmail,
+    }),
     html: licenseEmailHtml({
       key,
       email: to,
@@ -50,7 +93,7 @@ export async function sendLicenseEmail(
       resendUrl,
       portalUrl,
       activationUrl,
-      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+      supportEmail,
     }),
   })
 }
@@ -61,19 +104,29 @@ export async function sendDonationEmail(
     to: string
     product: Product
     planName: string
+    idempotencyKey?: string
   },
   sender: EmailSender = defaultSendEmail,
 ): Promise<void> {
-  const { to, product, planName } = options
+  const { to, product, planName, idempotencyKey } = options
+  const supportEmail = product.support_email ?? env.SUPPORT_EMAIL
   await sender(env, {
     from: resolveFromAddress(env, product),
     to,
     subject: `Thank you for supporting ${product.name}`,
+    replyTo: resolveReplyTo(env, product),
+    idempotencyKey,
+    text: donationEmailText({
+      email: to,
+      productName: product.name,
+      planName,
+      supportEmail,
+    }),
     html: donationEmailHtml({
       email: to,
       productName: product.name,
       planName,
-      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+      supportEmail,
     }),
   })
 }
@@ -85,10 +138,11 @@ export async function sendDigitalOrderEmail(
     product: Product
     planName: string
     order: Order
+    idempotencyKey?: string
   },
   sender: EmailSender = defaultSendEmail,
 ): Promise<void> {
-  const { to, product, planName, order } = options
+  const { to, product, planName, order, idempotencyKey } = options
   const baseUrl = env.BASE_URL.replace(/\/+$/, '')
   const portalUrl =
     order.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null
@@ -97,11 +151,25 @@ export async function sendDigitalOrderEmail(
     order.amount_total !== null && order.currency
       ? formatMoney(order.amount_total, order.currency)
       : null
+  const supportEmail = product.support_email ?? env.SUPPORT_EMAIL
 
   await sender(env, {
     from: resolveFromAddress(env, product),
     to,
     subject: `Order Confirmed — ${product.name} (${order.id})`,
+    replyTo: resolveReplyTo(env, product),
+    idempotencyKey: idempotencyKey ?? `digital-order:${order.id}`,
+    text: digitalOrderEmailText({
+      email: to,
+      productName: product.name,
+      planName,
+      orderId: order.id,
+      itemName: order.external_item_name,
+      formattedAmount,
+      redirectUrl,
+      portalUrl,
+      supportEmail,
+    }),
     html: digitalOrderEmailHtml({
       email: to,
       productName: product.name,
@@ -111,24 +179,79 @@ export async function sendDigitalOrderEmail(
       formattedAmount,
       redirectUrl,
       portalUrl,
-      supportEmail: product.support_email ?? env.SUPPORT_EMAIL,
+      supportEmail,
     }),
   })
 }
 
-export async function defaultSendEmail(
+export async function sendResendEmail(
   env: Bindings,
-  message: { from: string; to: string; subject: string; html: string },
+  message: EmailMessage,
+  deps: SendEmailDeps = {},
 ): Promise<void> {
   if (!env.RESEND_API_KEY) return
-  await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(message),
-  })
+
+  const fetchImpl = deps.fetchImpl ?? fetch
+  const sleep = deps.sleep ?? defaultSleep
+  const idempotencyKey = message.idempotencyKey?.trim() || crypto.randomUUID()
+
+  const payload: Record<string, unknown> = {
+    from: message.from,
+    to: message.to,
+    subject: message.subject,
+    html: message.html,
+  }
+  if (message.text) {
+    payload.text = message.text
+  }
+  if (message.replyTo) {
+    payload.reply_to = message.replyTo
+  }
+
+  let lastError: unknown = null
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const res = await fetchImpl('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.RESEND_API_KEY}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify(payload),
+      })
+
+      if (res.ok) return
+
+      const body = await res.text().catch(() => '')
+      const msg = `Resend failed with status ${res.status}: ${body.slice(0, 300)}`
+      console.error('[email]', msg)
+
+      if (!isRetryableStatus(res.status)) {
+        throw new NonRetryableEmailError(msg)
+      }
+      lastError = new Error(msg)
+    } catch (err) {
+      if (err instanceof NonRetryableEmailError) {
+        throw err
+      }
+      lastError = err
+      const errMsg = err instanceof Error ? err.message : String(err)
+      if (!errMsg.startsWith('Resend failed with status ')) {
+        console.error('[email] Resend request error:', errMsg)
+      }
+    }
+
+    if (attempt < RETRY_DELAYS_MS.length) {
+      await sleep(RETRY_DELAYS_MS[attempt])
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
+}
+
+export async function defaultSendEmail(env: Bindings, message: EmailMessage): Promise<void> {
+  await sendResendEmail(env, message)
 }
 
 function licenseEmailHtml(params: {
@@ -235,4 +358,95 @@ function donationEmailHtml(params: {
     Sent to ${safeEmail}. Need help? <a href="mailto:${safeSupport}">${safeSupport}</a>
   </p>
 </div>`
+}
+
+function licenseEmailText(params: {
+  key: string
+  email: string
+  productName: string
+  planName: string
+  resendUrl: string
+  portalUrl: string | null
+  activationUrl: string | null
+  supportEmail: string
+}): string {
+  const lines = [
+    'Thank you for your purchase!',
+    `Your ${params.productName} (${params.planName}) license key is: ${params.key}`,
+  ]
+  if (params.activationUrl) {
+    lines.push(`Activate in ${params.productName}: ${params.activationUrl}`)
+  }
+  lines.push(
+    '',
+    'How to activate:',
+    `1. Open ${params.productName}`,
+    '2. Paste the license key above to unlock your plan',
+    '',
+    `Sent to ${params.email}`,
+    `Resend key: ${params.resendUrl}`,
+  )
+  if (params.portalUrl) {
+    lines.push(`Manage subscription: ${params.portalUrl}`)
+  }
+  if (params.supportEmail) {
+    lines.push(`Support: ${params.supportEmail}`)
+  }
+  return lines.join('\n')
+}
+
+function digitalOrderEmailText(params: {
+  email: string
+  productName: string
+  planName: string
+  orderId: string
+  itemName: string | null
+  formattedAmount: string | null
+  redirectUrl: string | null
+  portalUrl: string | null
+  supportEmail: string
+}): string {
+  const lines = [
+    'Order Confirmed',
+    `Thank you for your purchase from ${params.productName} (${params.planName}). No license key is required for this digital order.`,
+    '',
+    `Order ID: ${params.orderId}`,
+    `Product: ${params.productName} (${params.planName})`,
+  ]
+  if (params.itemName) {
+    lines.push(`Item: ${params.itemName}`)
+  }
+  if (params.formattedAmount) {
+    lines.push(`Total Paid: ${params.formattedAmount}`)
+  }
+  if (params.redirectUrl) {
+    lines.push(`Continue to ${params.productName}: ${params.redirectUrl}`)
+  }
+  lines.push('', `Sent to ${params.email}`)
+  if (params.portalUrl) {
+    lines.push(`Manage subscription: ${params.portalUrl}`)
+  }
+  if (params.supportEmail) {
+    lines.push(`Support: ${params.supportEmail}`)
+  }
+  return lines.join('\n')
+}
+
+function donationEmailText(params: {
+  email: string
+  productName: string
+  planName: string
+  supportEmail: string
+}): string {
+  const lines = [
+    'Thank you for your support!',
+    `Your contribution (${params.planName}) to ${params.productName} has been received.`,
+    'There is no license key for this donation. Stripe will also send the payment receipt when configured.',
+    '',
+    `Sent to ${params.email}`,
+  ]
+  if (params.supportEmail) {
+    lines.push(`Need help? ${params.supportEmail}`)
+  }
+  return lines.join('\n')
 }

@@ -229,6 +229,7 @@ export interface Order {
   current_period_end: string | null
   cancel_at_period_end: 0 | 1
   fulfilled_at: string | null
+  email_sent_at: string | null
   created_at: string
   updated_at: string
 }

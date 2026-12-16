@@ -44,8 +44,9 @@ import type { Bindings } from '../src/types.ts'
 const MIGRATION_0001 = readFileSync(resolve(process.cwd(), 'migrations/0001_v2_initial.sql'), 'utf8')
 const MIGRATION_0002 = readFileSync(resolve(process.cwd(), 'migrations/0002_plan_pricing.sql'), 'utf8')
 const MIGRATION_0003 = readFileSync(resolve(process.cwd(), 'migrations/0003_orders_and_fulfillment.sql'), 'utf8')
+const MIGRATION_0004 = readFileSync(resolve(process.cwd(), 'migrations/0004_order_email_sent_at.sql'), 'utf8')
 
-const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003].join('\n')
+const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004].join('\n')
 
 function createMockD1(): D1Database {
   const sqlite = new DatabaseSync(':memory:')
