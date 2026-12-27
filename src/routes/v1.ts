@@ -140,8 +140,8 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
     let quantity = 1
     if (params.quantity !== undefined && params.quantity !== null) {
-      if (typeof params.quantity !== 'number' || !Number.isInteger(params.quantity) || params.quantity < 1 || params.quantity > 99) {
-        return { ok: false as const, status: 400 as const, error: 'quantity must be an integer between 1 and 99.', code: 'INVALID_PARAMETERS' }
+      if (typeof params.quantity !== 'number' || !Number.isInteger(params.quantity) || params.quantity < 1 || params.quantity > 9999) {
+        return { ok: false as const, status: 400 as const, error: 'quantity must be an integer between 1 and 9999.', code: 'INVALID_PARAMETERS' }
       }
       quantity = params.quantity
     }

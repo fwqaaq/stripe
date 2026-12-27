@@ -1585,8 +1585,8 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
     assert.equal(badMeta.status, 400)
     assert.equal(((await badMeta.json()) as { code: string }).code, 'RESERVED_METADATA_KEY')
 
-    // Reject invalid quantity (0 / 100 / float)
-    for (const badQty of [0, -1, 100, 1.5]) {
+    // Reject invalid quantity (0 / 10000 / float)
+    for (const badQty of [0, -1, 10000, 1.5]) {
       const qtyRes = await h.req('/v1/checkout-sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
