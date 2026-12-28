@@ -66,6 +66,7 @@ export interface Product {
   fulfillment_webhook_url: string | null
   fulfillment_secret_enc: string | null
   fulfillment_redirect_url: string | null
+  public_checkout: 0 | 1
   active: 0 | 1
   created_at: string
   updated_at: string
@@ -85,6 +86,7 @@ export interface Plan {
   entitlements: string
   max_activations: number | null
   sort_order: number
+  is_public: 0 | 1
   active: 0 | 1
   created_at: string
 }
@@ -152,6 +154,7 @@ export type CreateProductInput = {
   fulfillment_webhook_url?: string | null
   fulfillment_secret_enc?: string | null
   fulfillment_redirect_url?: string | null
+  public_checkout?: 0 | 1
 }
 
 export type CreatePlanInput = {
@@ -168,6 +171,7 @@ export type CreatePlanInput = {
   entitlements: string[]
   max_activations?: number | null
   sort_order?: number
+  is_public?: 0 | 1
 }
 
 export type NewLicense = {

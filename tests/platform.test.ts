@@ -45,8 +45,9 @@ const MIGRATION_0001 = readFileSync(resolve(process.cwd(), 'migrations/0001_v2_i
 const MIGRATION_0002 = readFileSync(resolve(process.cwd(), 'migrations/0002_plan_pricing.sql'), 'utf8')
 const MIGRATION_0003 = readFileSync(resolve(process.cwd(), 'migrations/0003_orders_and_fulfillment.sql'), 'utf8')
 const MIGRATION_0004 = readFileSync(resolve(process.cwd(), 'migrations/0004_order_email_sent_at.sql'), 'utf8')
+const MIGRATION_0005 = readFileSync(resolve(process.cwd(), 'migrations/0005_checkout_visibility.sql'), 'utf8')
 
-const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004].join('\n')
+const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004, MIGRATION_0005].join('\n')
 
 function createMockD1(): D1Database {
   const sqlite = new DatabaseSync(':memory:')
@@ -2470,5 +2471,340 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     assert.equal(byOrderJson.count, 1)
     assert.equal(byOrderJson.deliveries[0].status, 'delivered')
     assert.equal(byOrderJson.deliveries[0].order_id, orderIdBeta)
+  })
+
+  it('enforces dual-layer API-only checkout visibility (public_checkout & is_public) while preserving ShopAnything public flow', async () => {
+    const h = createHarness({ masterKey: h3MasterKey })
+    const adminHeaders = { 'X-Admin-Secret': 'super-admin-secret', 'Content-Type': 'application/json' }
+
+    // 1. Guard: cannot create or switch product to public_checkout=0 without fulfillment_secret
+    const guardCreate = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'singbox-wallet',
+        name: 'Orbit Panel Wallet',
+        kind: 'digital',
+        public_checkout: 0,
+      }),
+    })
+    assert.equal(guardCreate.status, 400)
+    const guardCreateJson = (await guardCreate.json()) as { code: string }
+    assert.equal(guardCreateJson.code, 'FULFILLMENT_SECRET_REQUIRED')
+
+    // Create singbox-wallet (public_checkout=1 initially), then generate secret, then switch to public_checkout=0
+    const createWallet = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'singbox-wallet',
+        name: 'Orbit Panel Wallet',
+        kind: 'digital',
+        allowed_origins: 'https://panel.fwqaaq.com',
+        fulfillment_webhook_url: 'https://panel.fwqaaq.com/api/webhooks/stripe-v2',
+      }),
+    })
+    assert.equal(createWallet.status, 201)
+
+    const guardPatch = await h.req('/admin/api/products/singbox-wallet', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ public_checkout: 0 }),
+    })
+    assert.equal(guardPatch.status, 400)
+    assert.equal(((await guardPatch.json()) as { code: string }).code, 'FULFILLMENT_SECRET_REQUIRED')
+
+    const secRes = await h.req('/admin/api/products/singbox-wallet/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(secRes.status, 200)
+    const { secret: walletSecret } = (await secRes.json()) as { secret: string }
+    assert.ok(walletSecret.startsWith('whsec_v2_'))
+
+    const hideWallet = await h.req('/admin/api/products/singbox-wallet', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ public_checkout: 0 }),
+    })
+    assert.equal(hideWallet.status, 200)
+
+    // Create 5 wallet plans with is_public=0 (topup-500/1000/2000/5000 + topup-unit-10)
+    const walletPlans = [
+      { code: 'topup-unit-10', name: 'Wallet Top-up Unit ($0.10)', amount: 0.1, sort_order: 5 },
+      { code: 'topup-500', name: 'Wallet Top-up $5', amount: 5, sort_order: 10 },
+      { code: 'topup-1000', name: 'Wallet Top-up $10', amount: 10, sort_order: 20 },
+      { code: 'topup-2000', name: 'Wallet Top-up $20', amount: 20, sort_order: 30 },
+      { code: 'topup-5000', name: 'Wallet Top-up $50', amount: 50, sort_order: 40 },
+    ]
+    for (const wp of walletPlans) {
+      const pr = await h.req('/admin/api/products/singbox-wallet/plans', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ ...wp, mode: 'payment', currency: 'usd', is_public: 0 }),
+      })
+      assert.equal(pr.status, 201)
+      const prJson = (await pr.json()) as { is_public: number }
+      assert.equal(prJson.is_public, 0)
+    }
+
+    // Create ShopAnything (public_checkout=1) and another product dig-other (with its own secret) + partial-hidden product
+    const createShop = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'shopanything',
+        name: 'ShopAnything',
+        kind: 'digital',
+        allowed_origins: 'https://shopanything.fwqaaq.com',
+        fulfillment_webhook_url: 'https://shopanything.fwqaaq.com/api/billing/webhook',
+      }),
+    })
+    assert.equal(createShop.status, 201)
+    assert.equal(
+      (await h.req('/admin/api/products/shopanything/plans', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ code: 'digital-once', name: 'Pro Access', mode: 'payment', amount: 9.9, currency: 'usd' }),
+      })).status,
+      201,
+    )
+
+    assert.equal(
+      (await h.req('/admin/api/products', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id: 'dig-other', name: 'Other Product', kind: 'digital' }),
+      })).status,
+      201,
+    )
+    const otherSecRes = await h.req('/admin/api/products/dig-other/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    const { secret: otherSecret } = (await otherSecRes.json()) as { secret: string }
+
+    // Partial visibility product: public_checkout=1, one public plan, one internal-tier (is_public=0)
+    assert.equal(
+      (await h.req('/admin/api/products', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id: 'mixed-prod', name: 'Mixed Product', kind: 'digital' }),
+      })).status,
+      201,
+    )
+    const mixedSecRes = await h.req('/admin/api/products/mixed-prod/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    const { secret: mixedSecret } = (await mixedSecRes.json()) as { secret: string }
+    assert.equal(
+      (await h.req('/admin/api/products/mixed-prod/plans', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ code: 'public-tier', name: 'Public Tier', mode: 'payment', amount: 12, currency: 'usd', sort_order: 10 }),
+      })).status,
+      201,
+    )
+    assert.equal(
+      (await h.req('/admin/api/products/mixed-prod/plans', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ code: 'internal-tier', name: 'Internal Tier', mode: 'payment', amount: 5, currency: 'usd', sort_order: 1, is_public: 0 }),
+      })).status,
+      201,
+    )
+
+    // 2. Public landing & discovery endpoints for hidden product -> 404 + noindex;
+    //    auxiliary post-checkout / support routes remain accessible without a back-link to /p/:productId
+    const landingHidden = await h.req('/p/singbox-wallet')
+    assert.equal(landingHidden.status, 404, 'expected 404 for /p/singbox-wallet')
+    assert.equal(landingHidden.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+
+    for (const path of [
+      '/p/singbox-wallet/cancel',
+      '/p/singbox-wallet/resend-key',
+      '/p/singbox-wallet/portal',
+      '/p/singbox-wallet/privacy',
+    ]) {
+      const r = await h.req(path)
+      assert.equal(r.status, 200, `expected 200 for ${path}`)
+      const html = await r.text()
+      assert.ok(!html.includes('href="https://stripe.test.dev/p/singbox-wallet"'), `${path} must not link back to hidden landing page`)
+    }
+    const prodApiHidden = await h.req('/v1/products/singbox-wallet')
+    assert.equal(prodApiHidden.status, 404)
+    assert.equal(((await prodApiHidden.json()) as { code: string }).code, 'PRODUCT_NOT_FOUND')
+
+    // 3. Browser GET checkout redirects blocked with 403 PUBLIC_CHECKOUT_DISABLED
+    for (const path of ['/v1/checkout/singbox-wallet', '/v1/checkout/singbox-wallet/topup-500']) {
+      const r = await h.req(path)
+      assert.equal(r.status, 403, `expected 403 for ${path}`)
+      assert.equal(((await r.json()) as { code: string }).code, 'PUBLIC_CHECKOUT_DISABLED')
+    }
+
+    // 4. POST /v1/checkout-sessions without auth on hidden product -> 401 CHECKOUT_AUTH_REQUIRED
+    const unauthWallet = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-500' }),
+    })
+    assert.equal(unauthWallet.status, 401)
+    assert.equal(((await unauthWallet.json()) as { code: string }).code, 'CHECKOUT_AUTH_REQUIRED')
+
+    // Wrong Bearer or cross-product Bearer -> 401 UNAUTHORIZED
+    for (const badAuth of ['Bearer wrong_token', `Bearer ${otherSecret}`]) {
+      const r = await h.req('/v1/checkout-sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: badAuth },
+        body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-500' }),
+      })
+      assert.equal(r.status, 401)
+      assert.equal(((await r.json()) as { code: string }).code, 'UNAUTHORIZED')
+    }
+
+    // Valid Bearer on singbox-wallet: fixed tier & high-quantity unit plan (quantity 500 and 9999)
+    const okFixed = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-500', quantity: 1 }),
+    })
+    assert.equal(okFixed.status, 201)
+
+    const okUnit500 = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 500 }),
+    })
+    assert.equal(okUnit500.status, 201)
+
+    const okUnit9999 = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 9999 }),
+    })
+    assert.equal(okUnit9999.status, 201)
+
+    const badQty10000 = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 10000 }),
+    })
+    assert.equal(badQty10000.status, 400)
+    assert.equal(((await badQty10000.json()) as { code: string }).code, 'INVALID_PARAMETERS')
+
+    // 5. Partial hidden plan (mixed-prod): public_checkout=1, internal-tier is_public=0
+    const mixedPage = await h.req('/p/mixed-prod')
+    assert.equal(mixedPage.status, 200)
+    const mixedHtml = await mixedPage.text()
+    assert.ok(mixedHtml.includes('Public Tier'))
+    assert.ok(!mixedHtml.includes('Internal Tier'))
+
+    const mixedProdApi = await h.req('/v1/products/mixed-prod')
+    assert.equal(mixedProdApi.status, 200)
+    const mixedProdJson = (await mixedProdApi.json()) as { plans: Array<{ code: string }> }
+    assert.deepEqual(mixedProdJson.plans.map((p) => p.code), ['public-tier'])
+
+    const mixedGetHidden = await h.req('/v1/checkout/mixed-prod/internal-tier')
+    assert.equal(mixedGetHidden.status, 403)
+    assert.equal(((await mixedGetHidden.json()) as { code: string }).code, 'PUBLIC_CHECKOUT_DISABLED')
+
+    const mixedUnauthHidden = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'mixed-prod', planCode: 'internal-tier' }),
+    })
+    assert.equal(mixedUnauthHidden.status, 401)
+    assert.equal(((await mixedUnauthHidden.json()) as { code: string }).code, 'CHECKOUT_AUTH_REQUIRED')
+
+    const mixedAuthHidden = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mixedSecret}` },
+      body: JSON.stringify({ productId: 'mixed-prod', planCode: 'internal-tier' }),
+    })
+    assert.equal(mixedAuthHidden.status, 201)
+
+    // Default plan selection on /v1/checkout/mixed-prod picks public-tier even though internal-tier has lower sort_order
+    const mixedDefaultCheckout = await h.req('/v1/checkout/mixed-prod')
+    assert.equal(mixedDefaultCheckout.status, 303)
+    assert.equal(h.createdSessions[h.createdSessions.length - 1]?.metadata?.plan_code, 'public-tier')
+
+    // 6. ShopAnything completely unaffected (no Authorization header needed)
+    assert.equal((await h.req('/p/shopanything')).status, 200)
+    assert.equal((await h.req('/v1/products/shopanything')).status, 200)
+    assert.equal((await h.req('/v1/checkout/shopanything')).status, 303)
+    const shopCheckout = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'shopanything', planCode: 'digital-once' }),
+    })
+    assert.equal(shopCheckout.status, 201)
+    const shopBody = (await shopCheckout.json()) as { sessionId: string }
+
+    // 7. Webhook & pull verification for singbox-wallet API-only checkout
+    const okUnitJson = (await okUnit500.json()) as { sessionId: string }
+    h.checkoutSessions.set(okUnitJson.sessionId, {
+      id: okUnitJson.sessionId,
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'wallet-user@example.com' },
+      payment_intent: 'pi_wallet_500',
+      amount_subtotal: 5000,
+      amount_total: 5000,
+      currency: 'usd',
+      line_items: { data: [{ quantity: 500 }] },
+      metadata: {
+        product_id: 'singbox-wallet',
+        plan_code: 'topup-unit-10',
+        plan_name: 'Wallet Top Up $0.10',
+      },
+    })
+    h.setNextEvent({
+      id: 'evt_wallet_500',
+      type: 'checkout.session.completed',
+      data: { object: h.checkoutSessions.get(okUnitJson.sessionId) },
+    })
+    const walletWh = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(walletWh.status, 200)
+
+    const pullWalletRes = await h.req(`/v1/orders/by-session/${okUnitJson.sessionId}`, {
+      headers: { Authorization: `Bearer ${walletSecret}` },
+    })
+    assert.equal(pullWalletRes.status, 200)
+    assert.equal(((await pullWalletRes.json()) as { order: { quantity: number } }).order.quantity, 500)
+
+    h.checkoutSessions.set(shopBody.sessionId, {
+      id: shopBody.sessionId,
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'shop-user@example.com' },
+      payment_intent: 'pi_shop_1',
+      amount_subtotal: 990,
+      amount_total: 990,
+      currency: 'usd',
+      line_items: { data: [{ quantity: 1 }] },
+      metadata: {
+        product_id: 'shopanything',
+        plan_code: 'digital-once',
+        plan_name: 'Pro Access',
+      },
+    })
+    const pullShopRes = await h.req(`/v1/orders/by-session/${shopBody.sessionId}`, {
+      headers: { Authorization: `Bearer ${walletSecret}` },
+    })
+    assert.equal(pullShopRes.status, 404)
+
+    // Admin UI includes visibility controls
+    const adminHtmlRes = await h.req('/admin', { headers: adminHeaders })
+    assert.equal(adminHtmlRes.status, 200)
+    const adminHtml = await adminHtmlRes.text()
+    assert.ok(adminHtml.includes('prodPublicSeg'))
+    assert.ok(adminHtml.includes('editPlanPublic'))
+    assert.ok(adminHtml.includes('cpIsPublic'))
+    assert.ok(adminHtml.includes('apiOnlyPlansBanner'))
   })
 })

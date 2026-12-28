@@ -2063,6 +2063,9 @@ function managementMarkup(): string {
 
             <!-- Sub-view A: Apple Switch Pricing Matrix (Default Star!) -->
             <div class="panel-b" id="subview-plans" hidden>
+              <div class="callout-warn" id="apiOnlyPlansBanner" hidden style="margin-bottom:14px">
+                当前项目已开启「仅 API 结账（隐藏公开页）」，所有套餐均不会对外公开展示，公开购买链接也将返回 403/404。
+              </div>
               <div class="matrix-toolbar">
                 <div>
                   <div style="font-size:15px;font-weight:700;letter-spacing:-0.015em">定价档位开关</div>
@@ -2134,6 +2137,7 @@ function managementMarkup(): string {
               <form id="productForm">
                 <input type="hidden" name="kind" id="prodKindInput" value="license">
                 <input type="hidden" name="active" id="prodActiveInput" value="1">
+                <input type="hidden" name="public_checkout" id="prodPublicInput" value="1">
 
                 <div class="form-grid">
                   <div class="field">
@@ -2157,6 +2161,15 @@ function managementMarkup(): string {
                   <div class="field" id="prodPrefixField">
                     <label class="field-label" for="prodPrefix"><span>密钥前缀</span><span class="field-opt">最多 8 位</span></label>
                     <input class="ctl mono" id="prodPrefix" name="key_prefix" placeholder="BILI" maxlength="8">
+                  </div>
+                  <div class="field full">
+                    <span class="field-label"><span>结账可见性（Public Checkout）</span><span class="field-opt">隐藏后需 Bearer 履约密钥下单</span></span>
+                    <div class="seg full" id="prodPublicSeg" role="group" aria-label="结账可见性">
+                      <span class="seg-thumb" aria-hidden="true"></span>
+                      <button type="button" class="seg-btn active" data-public="1">公开页面与接口可购</button>
+                      <button type="button" class="seg-btn" data-public="0">仅 API 结账（隐藏 /p/ 页面）</button>
+                    </div>
+                    <span class="field-hint" id="prodPublicHint">切换为「仅 API 结账」前，请先在下方的履约配置生成履约密钥；公开访问 /p/:productId 将返回 404，仅允许带 Authorization: Bearer 密钥调用 POST /v1/checkout-sessions。</span>
                   </div>
                 </div>
 
@@ -2484,8 +2497,14 @@ function modalsMarkup(): string {
               <input class="ctl" id="editPlanEnts" name="entitlements" placeholder="pro, hd_4k">
             </div>
             <div class="field">
-              <label class="field-label" for="editPlanMaxAct"><span>最大激活设备</span><span class="field-opt">可选</span></label>
+              <label class="field-label" for="editPlanMaxAct"><span>最大激活设备</span><span class="field-opt">继承项目请留空</span></label>
               <input class="ctl num" id="editPlanMaxAct" name="max_activations" type="number" min="1" max="1000" placeholder="继承项目">
+            </div>
+            <div class="field full">
+              <label class="check-row" style="margin-top:4px">
+                <input type="checkbox" id="editPlanPublic" name="is_public" checked>
+                <span>对外公开展示与可购买（取消勾选则仅允许带密钥 API 调用）</span>
+              </label>
             </div>
           </div>
           <p class="field-hint" style="margin-top:12px">改价时会自动调用 Stripe API 创建新的 Price ID 并无缝替换，对外结账链接保持不变。</p>
@@ -2586,6 +2605,12 @@ function modalsMarkup(): string {
             <div class="field">
               <label class="field-label" for="cpMaxAct"><span>最大激活设备</span><span class="field-opt">可选</span></label>
               <input class="ctl num" id="cpMaxAct" name="max_activations" type="number" min="1" max="1000" placeholder="继承项目">
+            </div>
+            <div class="field full">
+              <label class="check-row" style="margin-top:4px">
+                <input type="checkbox" id="cpIsPublic" name="is_public" checked>
+                <span>对外公开展示与可购买（取消勾选则仅 API 下单）</span>
+              </label>
             </div>
           </div>
         </div>
@@ -3303,6 +3328,10 @@ function managementScript(): string {
         document.getElementById('prodActiveInput').value = btn.dataset.active;
       });
 
+      var prodPublicCtrl = initSpringSeg('prodPublicSeg', function (btn) {
+        document.getElementById('prodPublicInput').value = btn.dataset.public;
+      });
+
       function setSegByData(ctrl, attr, value) {
         if (!ctrl) return;
         var btn = ctrl.box.querySelector('[' + attr + '="' + value + '"]');
@@ -3316,7 +3345,7 @@ function managementScript(): string {
         var next = !advAcc.classList.contains('open');
         advAcc.classList.toggle('open', next);
         advBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
-        if (next) requestAnimationFrame(function () { if (prodActiveCtrl) prodActiveCtrl.sync(true); });
+        if (next) requestAnimationFrame(function () { if (prodActiveCtrl) prodActiveCtrl.sync(true); if (prodPublicCtrl) prodPublicCtrl.sync(true); });
       });
 
       function renderDetailSubView() {
@@ -3329,6 +3358,7 @@ function managementScript(): string {
           requestAnimationFrame(function () {
             if (prodKindCtrl) prodKindCtrl.sync(true);
             if (prodActiveCtrl) prodActiveCtrl.sync(true);
+            if (prodPublicCtrl) prodPublicCtrl.sync(true);
           });
           return;
         }
@@ -3650,7 +3680,12 @@ function managementScript(): string {
           sumText.textContent = '待同步：' + parts.join(' · ');
         }
 
-        /* Live Buyer Preview (ONLY enabled standard tiers + active custom plans!) */
+        /* Live Buyer Preview (ONLY enabled standard tiers + active public custom plans!) */
+        var currentProd = products.find(function (p) { return p.id === selectedId; });
+        var isProductPublic = !currentProd || currentProd.public_checkout !== 0;
+        var apiOnlyBanner = document.getElementById('apiOnlyPlansBanner');
+        if (apiOnlyBanner) apiOnlyBanner.hidden = isProductPublic;
+
         var previewItems = enabledTiers.map(function (st) {
           return {
             name: st.name.trim() || st.def.label,
@@ -3662,7 +3697,7 @@ function managementScript(): string {
           };
         });
         customPlansState.forEach(function (pl) {
-          if (!pl.active) return;
+          if (!pl.active || pl.is_public === 0) return;
           var intKey = (pl.billing_interval || 'month') + ':' + (pl.billing_interval_count || 1);
           previewItems.push({
             name: pl.name,
@@ -3674,11 +3709,14 @@ function managementScript(): string {
           });
         });
         previewItems.sort(function (a, b) { return a.sortOrder - b.sortOrder; });
+        if (!isProductPublic) previewItems = [];
 
         document.getElementById('previewEnabledCount').textContent = previewItems.length + ' 个上架';
         var prevList = document.getElementById('matrixPreviewList');
         if (!previewItems.length) {
-          prevList.innerHTML = '<div class="empty-state" style="padding:24px 10px"><div class="meta">当前没有已开启的档位<br>打开左侧开关即可实时预览</div></div>';
+          prevList.innerHTML = isProductPublic
+            ? '<div class="empty-state" style="padding:24px 10px"><div class="meta">当前没有已开启的档位<br>打开左侧开关即可实时预览</div></div>'
+            : '<div class="empty-state" style="padding:24px 10px"><div class="meta">当前项目已关闭公开结账<br>仅允许带密钥的 API 结账，公开落地页将返回 404</div></div>';
         } else {
           var firstSubIdx = previewItems.length > 1 ? previewItems.findIndex(function (x) { return x.mode === 'subscription'; }) : -1;
           prevList.innerHTML = previewItems.map(function (item, idx) {
@@ -3877,7 +3915,7 @@ function managementScript(): string {
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px">' +
                 '<div>' +
                   '<div style="font-size:15px;font-weight:700">' + esc(pl.name) + '</div>' +
-                  '<div class="badges" style="margin-top:4px"><span class="badge blue mono">' + esc(pl.code) + '</span><span class="badge">' + esc(priceStr) + '</span></div>' +
+                  '<div class="badges" style="margin-top:4px"><span class="badge blue mono">' + esc(pl.code) + '</span><span class="badge">' + esc(priceStr) + '</span>' + (pl.is_public === 0 ? '<span class="badge orange">API-only</span>' : '') + '</div>' +
                 '</div>' +
                 '<label class="ios-switch" aria-label="切换套餐状态">' +
                   '<input type="checkbox" data-custom-toggle="' + esc(pl.id) + '"' + (pl.active ? ' checked' : '') + '>' +
@@ -4072,6 +4110,7 @@ function managementScript(): string {
       document.getElementById('openCustomPlanBtn').addEventListener('click', function () {
         document.getElementById('customPlanForm').reset();
         document.getElementById('cpSyncStripe').checked = true;
+        if (document.getElementById('cpIsPublic')) document.getElementById('cpIsPublic').checked = true;
         document.getElementById('cpCurrency').value = document.getElementById('matrixDefaultCurrency').value || 'usd';
         syncAmountInputStep(document.getElementById('cpAmount'), document.getElementById('cpCurrency').value);
         cpPriceMode = 'auto';
@@ -4098,6 +4137,7 @@ function managementScript(): string {
           mode: mode,
           entitlements: f.elements.entitlements.value.trim(),
           max_activations: f.elements.max_activations.value.trim() ? Number(f.elements.max_activations.value) : null,
+          is_public: f.elements.is_public && !f.elements.is_public.checked ? 0 : 1,
           sort_order: 60
         };
         if (cpPriceMode === 'auto') {
@@ -4177,17 +4217,23 @@ function managementScript(): string {
         var secretDesc = activeProd.kind === 'digital'
           ? (' · ' + (activeProd.has_fulfillment_secret ? '已配置履约密钥' : '未配置履约密钥'))
           : '';
-        spotSub.textContent = kindDesc + ' · 共 ' + planCount + ' 个套餐（' + activeCount + ' 个启用中）' + secretDesc;
-        spotActions.innerHTML =
-          '<a class="btn btn-bib light-pill" href="' + landingPath + '" target="_blank" rel="noopener"><span>预览买家定价页</span><span class="bib-orb"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5M6 5h5v5"/></svg></span></a>' +
-          '<button class="btn btn-bib glass-pill copy-btn" id="spotCopyLanding" type="button">' +
-            '<span class="copy-state idle"><span>复制落地页链接</span></span>' +
-            '<span class="copy-state done"><span>✓ 已复制链接</span></span>' +
-            '<span class="bib-orb"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.6"/><path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3"/></svg></span>' +
-          '</button>';
-        document.getElementById('spotCopyLanding').addEventListener('click', function () {
-          copyText(fullLanding, this, '已复制商品落地页链接');
-        });
+        var isPublic = activeProd.public_checkout !== 0;
+        var visDesc = isPublic ? '' : ' · 仅 API 结账（公开页已隐藏）';
+        spotSub.textContent = kindDesc + ' · 共 ' + planCount + ' 个套餐（' + activeCount + ' 个启用中）' + secretDesc + visDesc;
+        if (isPublic) {
+          spotActions.innerHTML =
+            '<a class="btn btn-bib light-pill" href="' + landingPath + '" target="_blank" rel="noopener"><span>预览买家定价页</span><span class="bib-orb"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5M6 5h5v5"/></svg></span></a>' +
+            '<button class="btn btn-bib glass-pill copy-btn" id="spotCopyLanding" type="button">' +
+              '<span class="copy-state idle"><span>复制落地页链接</span></span>' +
+              '<span class="copy-state done"><span>✓ 已复制链接</span></span>' +
+              '<span class="bib-orb"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.6"/><path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3"/></svg></span>' +
+            '</button>';
+          document.getElementById('spotCopyLanding').addEventListener('click', function () {
+            copyText(fullLanding, this, '已复制商品落地页链接');
+          });
+        } else {
+          spotActions.innerHTML = '<span class="badge orange" style="font-size:13px;padding:7px 14px">仅 API 结账 · /p/' + esc(activeProd.id) + ' 已关闭</span>';
+        }
       }
 
       /* Load & Render Products */
@@ -4235,6 +4281,7 @@ function managementScript(): string {
               '<div class="proj-sub num">' + esc(p.id) + ' · ' + planCount + ' 个套餐' + esc(secretMeta) + '</div>' +
             '</div>' +
             '<div class="badges" style="flex-shrink:0">' +
+              (p.public_checkout === 0 ? '<span class="badge orange">API-only</span>' : '') +
               '<span class="badge ' + kindBadgeCls + '">' + esc(kindLabel) + '</span>' +
               '<span class="badge ' + (p.active ? 'green' : 'red') + '">' + (p.active ? '启用' : '停用') + '</span>' +
             '</div>' +
@@ -4853,8 +4900,10 @@ function managementScript(): string {
         f.elements.id.readOnly = false;
         document.getElementById('prodKindInput').value = 'license';
         document.getElementById('prodActiveInput').value = '1';
+        document.getElementById('prodPublicInput').value = '1';
         setSegByData(prodKindCtrl, 'data-kind', 'license');
         setSegByData(prodActiveCtrl, 'data-active', '1');
+        setSegByData(prodPublicCtrl, 'data-public', '1');
         if (f.elements.send_buyer_email) f.elements.send_buyer_email.checked = false;
         if (f.elements.fulfillment_webhook_url) f.elements.fulfillment_webhook_url.value = '';
         if (f.elements.fulfillment_redirect_url) f.elements.fulfillment_redirect_url.value = '';
@@ -4881,8 +4930,10 @@ function managementScript(): string {
         f.elements.name.value = p.name;
         document.getElementById('prodKindInput').value = p.kind;
         document.getElementById('prodActiveInput').value = String(p.active);
+        document.getElementById('prodPublicInput').value = String(p.public_checkout ?? 1);
         setSegByData(prodKindCtrl, 'data-kind', p.kind);
         setSegByData(prodActiveCtrl, 'data-active', String(p.active));
+        setSegByData(prodPublicCtrl, 'data-public', String(p.public_checkout ?? 1));
         f.elements.key_prefix.value = p.key_prefix || '';
         f.elements.allowed_origins.value = p.allowed_origins || '';
         f.elements.from_name.value = p.from_name || '';
@@ -4937,6 +4988,7 @@ function managementScript(): string {
             : '';
         document.getElementById('editPlanEnts').value = (pl.entitlements || []).join(', ');
         document.getElementById('editPlanMaxAct').value = pl.max_activations == null ? '' : String(pl.max_activations);
+        if (document.getElementById('editPlanPublic')) document.getElementById('editPlanPublic').checked = pl.is_public !== 0;
         openSheet('editPlanDialog');
       }
 
@@ -4951,6 +5003,7 @@ function managementScript(): string {
           mode: mode,
           entitlements: f.elements.entitlements.value.trim(),
           max_activations: f.elements.max_activations.value.trim() ? Number(f.elements.max_activations.value) : null,
+          is_public: f.elements.is_public && !f.elements.is_public.checked ? 0 : 1,
         };
         var amt = f.elements.amount.value.trim();
         if (amt) {
@@ -4997,6 +5050,7 @@ function managementScript(): string {
           from_name: f.elements.from_name.value.trim() || null,
           support_email: f.elements.support_email.value.trim() || null,
           active: Number(f.elements.active.value),
+          public_checkout: Number(f.elements.public_checkout ? f.elements.public_checkout.value : 1),
         };
         if (kind === 'digital') {
           payload.send_buyer_email = f.elements.send_buyer_email && f.elements.send_buyer_email.checked ? 1 : 0;

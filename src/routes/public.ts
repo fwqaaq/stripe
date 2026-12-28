@@ -58,8 +58,11 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.get('/p/:productId', async (c) => {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
-    if (!product) return c.json({ error: 'Product not found.' }, 404)
-    const plans = await listPlansByProduct(c.env.DB, product.id, true)
+    if (!product || product.public_checkout === 0) {
+      c.header('X-Robots-Tag', 'noindex, nofollow')
+      return c.json({ error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }, 404)
+    }
+    const plans = (await listPlansByProduct(c.env.DB, product.id, true)).filter((p) => p.is_public === 1)
     return c.html(landingPage(product, plans, c.env.BASE_URL))
   })
 
@@ -70,7 +73,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const kind = product?.kind ?? 'license'
     const sessionId = c.req.query('session_id')?.trim()
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = product ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
+    const backUrl = product && product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
 
     if (sessionId && product) {
       if (kind === 'donation') {
@@ -178,7 +181,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
   router.get('/p/:productId/cancel', async (c) => {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = product ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
+    const backUrl = product && product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
     return c.html(cancelPage(product?.kind ?? 'license', { productName: product?.name, backUrl }))
   })
 
@@ -186,7 +189,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
+    const backUrl = product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
     }
@@ -205,7 +208,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getActiveProduct(c.env.DB, productId)
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
+    const backUrl = product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
     }
@@ -280,7 +283,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
+    const backUrl = product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
     }
@@ -300,7 +303,8 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const product = await getActiveProduct(c.env.DB, productId)
     if (!product) return c.json({ error: 'Product not found.' }, 404)
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = `${baseUrl}/p/${encodeURIComponent(product.id)}`
+    const backUrl = product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
+    const portalReturnUrl = backUrl ?? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal`
     if (product.kind === 'donation') {
       return c.html(donationNoLicensePage(product.name, product.support_email ?? c.env.SUPPORT_EMAIL, backUrl), 400)
     }
@@ -342,7 +346,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
       const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
       const portal = await stripe.billingPortal.sessions.create({
         customer: order.stripe_customer_id,
-        return_url: backUrl,
+        return_url: portalReturnUrl,
       })
       return c.redirect(portal.url, 303)
     }
@@ -370,7 +374,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
     const portal = await stripe.billingPortal.sessions.create({
       customer: license.stripe_customer_id,
-      return_url: backUrl,
+      return_url: portalReturnUrl,
     })
     return c.redirect(portal.url, 303)
   })
@@ -378,7 +382,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
   router.get('/p/:productId/privacy', async (c) => {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = product ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
+    const backUrl = product && product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
     return c.html(privacyPage(product, product?.support_email ?? c.env.SUPPORT_EMAIL, backUrl))
   })
 

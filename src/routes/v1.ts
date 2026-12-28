@@ -86,9 +86,12 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.get('/v1/products/:productId', async (c) => {
     const product = await getActiveProduct(c.env.DB, c.req.param('productId'))
-    if (!product) return c.json({ error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }, 404)
+    if (!product || product.public_checkout === 0) {
+      c.header('X-Robots-Tag', 'noindex, nofollow')
+      return c.json({ error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }, 404)
+    }
 
-    const plans = await listPlansByProduct(c.env.DB, product.id, true)
+    const plans = (await listPlansByProduct(c.env.DB, product.id, true)).filter((p) => p.is_public === 1)
     return c.json({
       id: product.id,
       name: product.name,
@@ -112,6 +115,8 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       quantity?: unknown
       allowPromotionCodes?: unknown
       metadata?: unknown
+      authHeader?: string
+      isBrowserGet?: boolean
     },
   ) {
     let externalItemId: string | undefined
@@ -183,13 +188,106 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       return { ok: false as const, status: 404 as const, error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }
     }
 
-    const activePlans = await listPlansByProduct(c.env.DB, product.id, true)
-    const plan = params.planCode
-      ? activePlans.find((p) => p.code === params.planCode) ?? null
-      : activePlans[0] ?? null
+    let authenticated = false
+    if (params.authHeader) {
+      const masterKey = c.env.FULFILLMENT_MASTER_KEY?.trim()
+      if (!masterKey) {
+        return {
+          ok: false as const,
+          status: 500 as const,
+          error: 'FULFILLMENT_MASTER_KEY is not configured.',
+          code: 'FULFILLMENT_MASTER_KEY_NOT_CONFIGURED',
+        }
+      }
+      if (!product.fulfillment_secret_enc) {
+        return {
+          ok: false as const,
+          status: product.public_checkout === 0 ? (503 as const) : (401 as const),
+          error:
+            product.public_checkout === 0
+              ? 'Fulfillment secret is not configured for this API-only product.'
+              : 'Unauthorized.',
+          code: product.public_checkout === 0 ? 'FULFILLMENT_SECRET_NOT_CONFIGURED' : 'UNAUTHORIZED',
+        }
+      }
+      let expectedSecret: string
+      try {
+        expectedSecret = await decryptProjectSecret(product.fulfillment_secret_enc, masterKey)
+      } catch {
+        return {
+          ok: false as const,
+          status: 500 as const,
+          error: 'Failed to verify product fulfillment secret.',
+          code: 'FULFILLMENT_SECRET_DECRYPT_FAILED',
+        }
+      }
+      if (!verifyBearerSecret(params.authHeader, expectedSecret)) {
+        return { ok: false as const, status: 401 as const, error: 'Unauthorized.', code: 'UNAUTHORIZED' }
+      }
+      authenticated = true
+    }
 
-    if (!plan) {
-      return { ok: false as const, status: 404 as const, error: 'Active plan not found for this product.', code: 'PLAN_NOT_FOUND' }
+    if (!authenticated && product.public_checkout === 0) {
+      if (params.isBrowserGet) {
+        return {
+          ok: false as const,
+          status: 403 as const,
+          error: 'Public checkout is disabled for this product.',
+          code: 'PUBLIC_CHECKOUT_DISABLED',
+        }
+      }
+      return {
+        ok: false as const,
+        status: 401 as const,
+        error: 'Authorization required for API-only checkout.',
+        code: 'CHECKOUT_AUTH_REQUIRED',
+      }
+    }
+
+    const activePlans = await listPlansByProduct(c.env.DB, product.id, true)
+    let plan: Plan | null = null
+    if (params.planCode) {
+      plan = activePlans.find((p) => p.code === params.planCode) ?? null
+      if (!plan) {
+        return { ok: false as const, status: 404 as const, error: 'Active plan not found for this product.', code: 'PLAN_NOT_FOUND' }
+      }
+      if (!authenticated && plan.is_public === 0) {
+        if (params.isBrowserGet) {
+          return {
+            ok: false as const,
+            status: 403 as const,
+            error: 'Public checkout is disabled for this plan.',
+            code: 'PUBLIC_CHECKOUT_DISABLED',
+          }
+        }
+        return {
+          ok: false as const,
+          status: 401 as const,
+          error: 'Authorization required for API-only checkout.',
+          code: 'CHECKOUT_AUTH_REQUIRED',
+        }
+      }
+    } else {
+      if (activePlans.length === 0) {
+        return { ok: false as const, status: 404 as const, error: 'Active plan not found for this product.', code: 'PLAN_NOT_FOUND' }
+      }
+      plan = authenticated ? activePlans[0] : activePlans.find((p) => p.is_public === 1) ?? null
+      if (!plan) {
+        if (params.isBrowserGet) {
+          return {
+            ok: false as const,
+            status: 403 as const,
+            error: 'Public checkout is disabled for this product.',
+            code: 'PUBLIC_CHECKOUT_DISABLED',
+          }
+        }
+        return {
+          ok: false as const,
+          status: 401 as const,
+          error: 'Authorization required for API-only checkout.',
+          code: 'CHECKOUT_AUTH_REQUIRED',
+        }
+      }
     }
 
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
@@ -279,6 +377,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         planCode: c.req.query('plan') || undefined,
         customerEmail: c.req.query('email') || undefined,
         clientReferenceId: c.req.query('ref') || undefined,
+        isBrowserGet: true,
       })
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.redirect(res.url, 303)
@@ -295,6 +394,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         planCode: c.req.param('planCode'),
         customerEmail: c.req.query('email') || undefined,
         clientReferenceId: c.req.query('ref') || undefined,
+        isBrowserGet: true,
       })
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.redirect(res.url, 303)
@@ -323,6 +423,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         return c.json({ error: 'productId is required.', code: 'MISSING_PARAMETERS' }, 400)
       }
 
+      const authHeader = c.req.header('authorization')?.trim() || undefined
       const res = await createCheckoutSessionForPlan(c, {
         productId: body.productId.trim(),
         planCode: body.planCode?.trim() || undefined,
@@ -335,6 +436,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
         quantity: body.quantity,
         allowPromotionCodes: body.allowPromotionCodes,
         metadata: body.metadata,
+        authHeader,
       })
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.json({ sessionId: res.sessionId, url: res.url, planCode: res.planCode }, 201)

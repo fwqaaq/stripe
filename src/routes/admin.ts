@@ -208,6 +208,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       send_buyer_email?: boolean | number | string
       fulfillment_webhook_url?: string | null
       fulfillment_redirect_url?: string | null
+      public_checkout?: boolean | number | string
     }>()
 
     const id = body.id?.trim().toLowerCase() ?? ''
@@ -241,6 +242,24 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
         return c.json({ error: 'send_buyer_email must be a boolean or 0/1.' }, 400)
       }
       sendBuyerEmail = parsedFlag
+    }
+
+    let publicCheckout: 0 | 1 = 1
+    if (body.public_checkout !== undefined) {
+      const parsedFlag = parseBinaryFlag(body.public_checkout)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'public_checkout must be a boolean or 0/1.' }, 400)
+      }
+      if (parsedFlag === 0) {
+        return c.json(
+          {
+            error: 'Generate a fulfillment secret before enabling API-only checkout.',
+            code: 'FULFILLMENT_SECRET_REQUIRED',
+          },
+          400,
+        )
+      }
+      publicCheckout = parsedFlag
     }
 
     let fulfillmentWebhookUrl: string | null = null
@@ -288,6 +307,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       send_buyer_email: sendBuyerEmail,
       fulfillment_webhook_url: fulfillmentWebhookUrl,
       fulfillment_redirect_url: fulfillmentRedirectUrl,
+      public_checkout: publicCheckout,
     })
 
     return c.json({ ok: true, id }, 201)
@@ -414,6 +434,23 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
         return c.json({ error: 'fulfillment_redirect_url must be a string or null.' }, 400)
       }
     }
+    if ('public_checkout' in body) {
+      const parsedFlag = parseBinaryFlag(body.public_checkout)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'public_checkout must be a boolean or 0/1.' }, 400)
+      }
+      if (parsedFlag === 0 && !existing.fulfillment_secret_enc) {
+        return c.json(
+          {
+            error: 'Generate a fulfillment secret before enabling API-only checkout.',
+            code: 'FULFILLMENT_SECRET_REQUIRED',
+          },
+          400,
+        )
+      }
+      fields.push('public_checkout')
+      values.push(parsedFlag)
+    }
     if ('active' in body) {
       const active = body.active === 1 || body.active === true || body.active === '1' ? 1 : 0
       fields.push('active')
@@ -494,6 +531,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       entitlements?: string[] | string
       max_activations?: number | string | null
       sort_order?: number
+      is_public?: boolean | number | string
     }>()
 
     const code = body.code?.trim().toLowerCase() ?? ''
@@ -628,6 +666,15 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const entitlements = parseEntitlements(body.entitlements)
     const sortOrder = typeof body.sort_order === 'number' && Number.isFinite(body.sort_order) ? body.sort_order : 0
 
+    let isPublic: 0 | 1 = 1
+    if (body.is_public !== undefined) {
+      const parsedFlag = parseBinaryFlag(body.is_public)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'is_public must be a boolean or 0/1.' }, 400)
+      }
+      isPublic = parsedFlag
+    }
+
     await createPlan(c.env.DB, {
       id,
       product_id: productId,
@@ -642,6 +689,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       entitlements,
       max_activations: maxAct,
       sort_order: sortOrder,
+      is_public: isPublic,
     })
 
     const formatted = formatPlanPrice(
@@ -665,6 +713,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
         currency,
         billing_interval: billingInterval,
         billing_interval_count: billingIntervalCount,
+        is_public: isPublic,
         formatted_price: formatted?.fullText ?? null,
       },
       201,
@@ -831,6 +880,14 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       if (!Number.isSafeInteger(order)) return c.json({ error: 'sort_order must be an integer.' }, 400)
       fields.push('sort_order')
       values.push(order)
+    }
+    if ('is_public' in body) {
+      const parsedFlag = parseBinaryFlag(body.is_public)
+      if (parsedFlag === 'invalid') {
+        return c.json({ error: 'is_public must be a boolean or 0/1.' }, 400)
+      }
+      fields.push('is_public')
+      values.push(parsedFlag)
     }
     if ('active' in body) {
       const active = body.active === 1 || body.active === true || body.active === '1' ? 1 : 0

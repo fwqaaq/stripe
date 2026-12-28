@@ -53,8 +53,9 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
       `INSERT INTO products (
         id, name, kind, key_prefix, allowed_origins, from_name,
         support_email, max_activations, activation_redirect_template, stripe_product_id,
-        send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, fulfillment_redirect_url
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, fulfillment_redirect_url,
+        public_checkout
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.id,
@@ -71,6 +72,7 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
       input.fulfillment_webhook_url ?? null,
       input.fulfillment_secret_enc ?? null,
       input.fulfillment_redirect_url ?? null,
+      input.public_checkout ?? 1,
     )
     .run()
 }
@@ -143,8 +145,8 @@ export async function createPlan(db: D1Database, input: CreatePlanInput): Promis
       `INSERT INTO plans (
         id, product_id, code, name, mode, stripe_price_id,
         unit_amount, currency, billing_interval, billing_interval_count,
-        entitlements, max_activations, sort_order
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        entitlements, max_activations, sort_order, is_public
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.id,
@@ -160,6 +162,7 @@ export async function createPlan(db: D1Database, input: CreatePlanInput): Promis
       JSON.stringify(input.entitlements),
       input.max_activations ?? null,
       input.sort_order ?? 0,
+      input.is_public ?? 1,
     )
     .run()
 }
