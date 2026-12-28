@@ -336,6 +336,22 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
     if (externalItemName) sessionMetadata.external_item_name = externalItemName
 
     const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
+    const displayName = product.checkout_display_name?.trim() || undefined
+    const descriptor = product.statement_descriptor?.trim() || undefined
+    const paymentIntentData =
+      plan.mode === 'payment' && (externalItemName || descriptor)
+        ? {
+            ...(externalItemName ? { description: externalItemName } : {}),
+            ...(descriptor
+              ? {
+                  // Non-card charges use the full descriptor; card charges
+                  // append the suffix to the account statement prefix.
+                  statement_descriptor: descriptor,
+                  statement_descriptor_suffix: descriptor,
+                }
+              : {}),
+          }
+        : undefined
     const session = await stripe.checkout.sessions.create({
       line_items: [{ price: plan.stripe_price_id, quantity }],
       mode: plan.mode,
@@ -344,6 +360,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       customer_email: params.customerEmail?.trim() || undefined,
       client_reference_id: params.clientReferenceId?.trim() || undefined,
       ...(allowPromotionCodes !== undefined ? { allow_promotion_codes: allowPromotionCodes } : {}),
+      ...(displayName ? { branding_settings: { display_name: displayName } } : {}),
       ...(externalItemName
         ? {
             custom_text: {
@@ -351,15 +368,9 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
                 message: externalItemName,
               },
             },
-            ...(plan.mode === 'payment'
-              ? {
-                  payment_intent_data: {
-                    description: externalItemName,
-                  },
-                }
-              : {}),
           }
         : {}),
+      ...(paymentIntentData ? { payment_intent_data: paymentIntentData } : {}),
       metadata: sessionMetadata,
     })
 

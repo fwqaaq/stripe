@@ -86,6 +86,24 @@ function parseProductKind(value: unknown): ProductKind | null {
   return value === 'license' || value === 'digital' || value === 'donation' ? value : null
 }
 
+function normalizeDisplayName(value: string | null | undefined): string | null {
+  const trimmed = typeof value === 'string' ? value.trim().slice(0, 100) : ''
+  return trimmed || null
+}
+
+function normalizeDescriptor(value: string | null | undefined): string | null {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  return trimmed || null
+}
+
+function isValidDescriptor(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z0-9 .\-]{5,22}$/.test(value.trim()) &&
+    /[A-Za-z]/.test(value)
+  )
+}
+
 function parseBinaryFlag(value: unknown): 0 | 1 | 'invalid' {
   if (value === true || value === 1 || value === '1') return 1
   if (value === false || value === 0 || value === '0') return 0
@@ -209,6 +227,8 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       fulfillment_webhook_url?: string | null
       fulfillment_redirect_url?: string | null
       public_checkout?: boolean | number | string
+      checkout_display_name?: string | null
+      statement_descriptor?: string | null
     }>()
 
     const id = body.id?.trim().toLowerCase() ?? ''
@@ -291,6 +311,10 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       : (body.allowed_origins ?? '')
     const normalizedOrigins = parseAllowedOrigins(originsRaw).join(',')
 
+    if (body.statement_descriptor !== undefined && body.statement_descriptor !== null && body.statement_descriptor !== '' && !isValidDescriptor(body.statement_descriptor)) {
+      return c.json({ error: 'statement_descriptor must be 5-22 Latin characters with at least one letter.' }, 400)
+    }
+
     const existing = await getProduct(c.env.DB, id)
     if (existing) return c.json({ error: 'Product id already exists.' }, 409)
 
@@ -308,6 +332,8 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       fulfillment_webhook_url: fulfillmentWebhookUrl,
       fulfillment_redirect_url: fulfillmentRedirectUrl,
       public_checkout: publicCheckout,
+      checkout_display_name: normalizeDisplayName(body.checkout_display_name),
+      statement_descriptor: normalizeDescriptor(body.statement_descriptor),
     })
 
     return c.json({ ok: true, id }, 201)
@@ -433,6 +459,18 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       } else {
         return c.json({ error: 'fulfillment_redirect_url must be a string or null.' }, 400)
       }
+    }
+    if ('checkout_display_name' in body) {
+      fields.push('checkout_display_name')
+      values.push(normalizeDisplayName(body.checkout_display_name as string | null))
+    }
+    if ('statement_descriptor' in body) {
+      const raw = body.statement_descriptor
+      if (raw !== null && raw !== '' && !isValidDescriptor(raw)) {
+        return c.json({ error: 'statement_descriptor must be 5-22 Latin characters with at least one letter.' }, 400)
+      }
+      fields.push('statement_descriptor')
+      values.push(normalizeDescriptor(raw as string | null))
     }
     if ('public_checkout' in body) {
       const parsedFlag = parseBinaryFlag(body.public_checkout)

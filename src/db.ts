@@ -54,8 +54,8 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
         id, name, kind, key_prefix, allowed_origins, from_name,
         support_email, max_activations, activation_redirect_template, stripe_product_id,
         send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, fulfillment_redirect_url,
-        public_checkout
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        public_checkout, checkout_display_name, statement_descriptor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.id,
@@ -73,6 +73,8 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
       input.fulfillment_secret_enc ?? null,
       input.fulfillment_redirect_url ?? null,
       input.public_checkout ?? 1,
+      input.checkout_display_name ?? null,
+      input.statement_descriptor ?? null,
     )
     .run()
 }

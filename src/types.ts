@@ -67,6 +67,8 @@ export interface Product {
   fulfillment_secret_enc: string | null
   fulfillment_redirect_url: string | null
   public_checkout: 0 | 1
+  checkout_display_name: string | null
+  statement_descriptor: string | null
   active: 0 | 1
   created_at: string
   updated_at: string
@@ -155,6 +157,8 @@ export type CreateProductInput = {
   fulfillment_secret_enc?: string | null
   fulfillment_redirect_url?: string | null
   public_checkout?: 0 | 1
+  checkout_display_name?: string | null
+  statement_descriptor?: string | null
 }
 
 export type CreatePlanInput = {

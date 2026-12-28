@@ -46,8 +46,9 @@ const MIGRATION_0002 = readFileSync(resolve(process.cwd(), 'migrations/0002_plan
 const MIGRATION_0003 = readFileSync(resolve(process.cwd(), 'migrations/0003_orders_and_fulfillment.sql'), 'utf8')
 const MIGRATION_0004 = readFileSync(resolve(process.cwd(), 'migrations/0004_order_email_sent_at.sql'), 'utf8')
 const MIGRATION_0005 = readFileSync(resolve(process.cwd(), 'migrations/0005_checkout_visibility.sql'), 'utf8')
+const MIGRATION_0006 = readFileSync(resolve(process.cwd(), 'migrations/0006_checkout_branding.sql'), 'utf8')
 
-const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004, MIGRATION_0005].join('\n')
+const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004, MIGRATION_0005, MIGRATION_0006].join('\n')
 
 function createMockD1(): D1Database {
   const sqlite = new DatabaseSync(':memory:')
@@ -2663,6 +2664,8 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       assert.equal(((await r.json()) as { code: string }).code, 'UNAUTHORIZED')
     }
 
+    await updateProduct(h.env.DB, 'singbox-wallet', ['checkout_display_name', 'statement_descriptor'], ['NomadIP', 'NOMADIP'])
+
     // Valid Bearer on singbox-wallet: fixed tier & high-quantity unit plan (quantity 500 and 9999)
     const okFixed = await h.req('/v1/checkout-sessions', {
       method: 'POST',
@@ -2670,6 +2673,10 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-500', quantity: 1 }),
     })
     assert.equal(okFixed.status, 201)
+    const branded = h.createdSessions[h.createdSessions.length - 1] as any
+    assert.equal(branded.branding_settings?.display_name, 'NomadIP')
+    assert.equal(branded.payment_intent_data?.statement_descriptor, 'NOMADIP')
+    assert.equal(branded.payment_intent_data?.statement_descriptor_suffix, 'NOMADIP')
 
     const okUnit500 = await h.req('/v1/checkout-sessions', {
       method: 'POST',
@@ -2740,6 +2747,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     })
     assert.equal(shopCheckout.status, 201)
     const shopBody = (await shopCheckout.json()) as { sessionId: string }
+    const shopSession = h.createdSessions[h.createdSessions.length - 1] as any
+    assert.equal(shopSession.branding_settings, undefined)
+    assert.equal(shopSession.payment_intent_data?.statement_descriptor, undefined)
 
     // 7. Webhook & pull verification for singbox-wallet API-only checkout
     const okUnitJson = (await okUnit500.json()) as { sessionId: string }
