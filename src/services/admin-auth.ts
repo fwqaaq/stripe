@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
+import { isAdminTokenRevoked, revokeAdminToken } from '../db.ts'
 import type { AppEnv } from '../types.ts'
 import { timingSafeEqual } from './security.ts'
 
@@ -8,20 +9,52 @@ const SESSION_SECONDS = 8 * 60 * 60
 
 type AdminJwtPayload = {
   sub: 'admin'
+  jti: string
   iat: number
   exp: number
+}
+
+export function isAdminSecretHeaderValid(c: Context<AppEnv>): boolean {
+  const adminSecret = c.env.ADMIN_SECRET
+  if (!adminSecret) return false
+  const secret = c.req.header('x-admin-secret')
+  return Boolean(secret && timingSafeEqual(secret, adminSecret))
+}
+
+export function isSameOriginAdminRequest(c: Context<AppEnv>): boolean {
+  const method = c.req.method.toUpperCase()
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true
+  if (isAdminSecretHeaderValid(c)) return true
+
+  const originHeader = c.req.header('origin')?.trim()
+  if (!originHeader) return true
+
+  let requestOrigin: string
+  let baseOrigin: string
+  try {
+    requestOrigin = new URL(originHeader).origin
+    baseOrigin = new URL(c.env.BASE_URL).origin
+  } catch {
+    return false
+  }
+  return requestOrigin === baseOrigin
 }
 
 export async function isAdminRequest(c: Context<AppEnv>): Promise<boolean> {
   const adminSecret = c.env.ADMIN_SECRET
   if (!adminSecret) return false
 
-  const secret = c.req.header('x-admin-secret')
-  if (secret && timingSafeEqual(secret, adminSecret)) return true
+  if (isAdminSecretHeaderValid(c)) return true
 
   const token = getCookie(c, COOKIE_NAME)
   if (!token) return false
-  return verifyAdminJwt(token, adminSecret)
+  const payload = await verifyAdminJwt(token, adminSecret)
+  if (!payload) return false
+  if (payload.jti) {
+    const revoked = await isAdminTokenRevoked(c.env.DB, payload.jti)
+    if (revoked) return false
+  }
+  return true
 }
 
 export async function setAdminSession(c: Context<AppEnv>): Promise<void> {
@@ -33,6 +66,17 @@ export async function setAdminSession(c: Context<AppEnv>): Promise<void> {
     sameSite: 'Strict',
     secure: isSecureRequest(c),
   })
+}
+
+export async function revokeAdminSession(c: Context<AppEnv>): Promise<void> {
+  const adminSecret = c.env.ADMIN_SECRET
+  const token = getCookie(c, COOKIE_NAME)
+  if (!adminSecret || !token) return
+
+  const payload = await verifyAdminJwt(token, adminSecret)
+  if (payload?.jti && payload.exp) {
+    await revokeAdminToken(c.env.DB, payload.jti, payload.exp)
+  }
 }
 
 export function clearAdminSession(c: Context<AppEnv>): void {
@@ -47,6 +91,7 @@ async function signAdminJwt(secret: string): Promise<string> {
   const header = { alg: 'HS256', typ: 'JWT' }
   const payload: AdminJwtPayload = {
     sub: 'admin',
+    jti: crypto.randomUUID(),
     iat: now,
     exp: now + SESSION_SECONDS,
   }
@@ -55,26 +100,32 @@ async function signAdminJwt(secret: string): Promise<string> {
   return `${data}.${base64UrlEncode(signature)}`
 }
 
-async function verifyAdminJwt(token: string, secret: string): Promise<boolean> {
+async function verifyAdminJwt(token: string, secret: string): Promise<AdminJwtPayload | null> {
   const parts = token.split('.')
-  if (parts.length !== 3) return false
+  if (parts.length !== 3) return null
 
   const [headerPart, payloadPart, signaturePart] = parts
   const header = parseJsonPart<{ alg?: string; typ?: string }>(headerPart)
-  if (!header || header.alg !== 'HS256') return false
+  if (!header || header.alg !== 'HS256') return null
 
   const payload = parseJwtPayload(payloadPart)
-  if (!payload || payload.sub !== 'admin') return false
-  if (payload.exp <= Math.floor(Date.now() / 1000)) return false
+  if (!payload || payload.sub !== 'admin') return null
+  if (payload.exp <= Math.floor(Date.now() / 1000)) return null
 
   const key = await importHmacKey(secret)
-  const signature = base64UrlDecode(signaturePart)
-  return crypto.subtle.verify(
+  let signature: Uint8Array
+  try {
+    signature = base64UrlDecode(signaturePart)
+  } catch {
+    return null
+  }
+  const ok = await crypto.subtle.verify(
     'HMAC',
     key,
     signature,
     new TextEncoder().encode(`${headerPart}.${payloadPart}`),
   )
+  return ok ? payload : null
 }
 
 function parseJsonPart<T>(part: string): T | null {

@@ -1156,3 +1156,102 @@ export async function listFulfillmentDeliveries(
   const { results } = await db.prepare(sql).bind(...params).all<FulfillmentDelivery>()
   return results
 }
+
+// ── Admin Security (JWT Revocation & Audit Logs) ─────────────────────────────
+
+export async function isAdminTokenRevoked(db: D1Database, jti: string): Promise<boolean> {
+  if (!jti) return false
+  const row = await db
+    .prepare('SELECT jti FROM admin_revoked_tokens WHERE jti = ?')
+    .bind(jti)
+    .first<{ jti: string }>()
+  return Boolean(row)
+}
+
+export async function revokeAdminToken(
+  db: D1Database,
+  jti: string,
+  expiresAt: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO admin_revoked_tokens (jti, expires_at)
+       VALUES (?, ?)`,
+    )
+    .bind(jti, expiresAt)
+    .run()
+  // Best-effort cleanup of already-expired revocations
+  await db
+    .prepare('DELETE FROM admin_revoked_tokens WHERE expires_at <= ?')
+    .bind(nowSec)
+    .run()
+}
+
+export interface AdminAuditLogRow {
+  id: string
+  action: string
+  target_type: string
+  target_id: string | null
+  detail_json: string
+  ip: string | null
+  created_at: string
+}
+
+export async function writeAdminAuditLog(
+  db: D1Database,
+  entry: {
+    action: string
+    targetType: string
+    targetId?: string | null
+    detail?: Record<string, unknown>
+    ip?: string | null
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO admin_audit_logs (id, action, target_type, target_id, detail_json, ip)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      `aud_${crypto.randomUUID().replace(/-/g, '')}`,
+      entry.action,
+      entry.targetType,
+      entry.targetId ?? null,
+      JSON.stringify(entry.detail ?? {}),
+      entry.ip ?? null,
+    )
+    .run()
+}
+
+export async function listAdminAuditLogs(
+  db: D1Database,
+  limit = 50,
+): Promise<AdminAuditLogRow[]> {
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200)
+  const { results } = await db
+    .prepare('SELECT * FROM admin_audit_logs ORDER BY created_at DESC, id DESC LIMIT ?')
+    .bind(safeLimit)
+    .all<AdminAuditLogRow>()
+  return results
+}
+
+export async function productHasHistory(db: D1Database, productId: string): Promise<boolean> {
+  const orderRow = await db
+    .prepare('SELECT 1 AS hit FROM orders WHERE product_id = ? LIMIT 1')
+    .bind(productId)
+    .first<{ hit: number }>()
+  if (orderRow) return true
+
+  const licenseRow = await db
+    .prepare('SELECT 1 AS hit FROM licenses WHERE product_id = ? LIMIT 1')
+    .bind(productId)
+    .first<{ hit: number }>()
+  if (licenseRow) return true
+
+  const donationRow = await db
+    .prepare('SELECT 1 AS hit FROM donations WHERE product_id = ? LIMIT 1')
+    .bind(productId)
+    .first<{ hit: number }>()
+  return Boolean(donationRow)
+}

@@ -140,6 +140,7 @@ async function failDeliveryAndOrder(
   db: D1Database,
   eventId: string,
   orderId: string,
+  eventType: FulfillmentEventType,
   httpStatus: number | null,
   error: string,
   failureKind: 'retryable' | 'permanent',
@@ -149,7 +150,18 @@ async function failDeliveryAndOrder(
     httpStatus,
     error,
   })
-  await updateOrderFulfillmentStatus(db, orderId, 'failed')
+  // Never let subsequent lifecycle webhook failures (renewed/refunded/disputed/etc.)
+  // overwrite an order's initial fulfillment_status='delivered' state.
+  if (eventType === 'order.fulfilled') {
+    await db
+      .prepare(
+        `UPDATE orders
+         SET fulfillment_status = 'failed', updated_at = datetime('now')
+         WHERE id = ? AND fulfillment_status != 'delivered'`,
+      )
+      .bind(orderId)
+      .run()
+  }
   const updated = await getFulfillmentDelivery(db, eventId)
   return {
     status: 'failed',
@@ -223,6 +235,7 @@ export async function deliverFulfillmentByEventId(
       db,
       claimed.event_id,
       claimed.order_id,
+      claimed.event_type,
       null,
       'Invalid or blocked webhook target URL',
       'permanent',
@@ -234,6 +247,7 @@ export async function deliverFulfillmentByEventId(
       db,
       claimed.event_id,
       claimed.order_id,
+      claimed.event_type,
       null,
       'Missing encrypted project secret or FULFILLMENT_MASTER_KEY',
       'permanent',
@@ -245,7 +259,15 @@ export async function deliverFulfillmentByEventId(
     secret = await decryptProjectSecret(params.product.fulfillment_secret_enc, params.masterKey)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to decrypt project secret'
-    return failDeliveryAndOrder(db, claimed.event_id, claimed.order_id, null, message, 'permanent')
+    return failDeliveryAndOrder(
+      db,
+      claimed.event_id,
+      claimed.order_id,
+      claimed.event_type,
+      null,
+      message,
+      'permanent',
+    )
   }
 
   let signature: string
@@ -253,7 +275,15 @@ export async function deliverFulfillmentByEventId(
     signature = await signFulfillmentWebhook(secret, claimed.payload_json, nowSec)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to sign webhook payload'
-    return failDeliveryAndOrder(db, claimed.event_id, claimed.order_id, null, message, 'permanent')
+    return failDeliveryAndOrder(
+      db,
+      claimed.event_id,
+      claimed.order_id,
+      claimed.event_type,
+      null,
+      message,
+      'permanent',
+    )
   }
 
   const controller = new AbortController()
@@ -278,9 +308,10 @@ export async function deliverFulfillmentByEventId(
         httpStatus: response.status,
         error: null,
       })
-      const fulfilledAt =
-        claimed.event_type === 'order.fulfilled' ? new Date(nowSec * 1000).toISOString() : undefined
-      await updateOrderFulfillmentStatus(db, claimed.order_id, 'delivered', fulfilledAt)
+      if (claimed.event_type === 'order.fulfilled') {
+        const fulfilledAt = new Date(nowSec * 1000).toISOString()
+        await updateOrderFulfillmentStatus(db, claimed.order_id, 'delivered', fulfilledAt)
+      }
       const updated = await getFulfillmentDelivery(db, claimed.event_id)
       return {
         status: 'delivered',
@@ -305,13 +336,22 @@ export async function deliverFulfillmentByEventId(
       db,
       claimed.event_id,
       claimed.order_id,
+      claimed.event_type,
       response.status,
       errMsg,
       failureKind,
     )
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    return failDeliveryAndOrder(db, claimed.event_id, claimed.order_id, null, message, 'retryable')
+    return failDeliveryAndOrder(
+      db,
+      claimed.event_id,
+      claimed.order_id,
+      claimed.event_type,
+      null,
+      message,
+      'retryable',
+    )
   } finally {
     clearTimeout(timer)
   }

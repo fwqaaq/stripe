@@ -81,6 +81,12 @@ function safeWaitUntil(c: Context<AppEnv>): ((promise: Promise<unknown>) => void
   return undefined
 }
 
+function internalErrorResponse(c: Context<AppEnv>, scope: string, err: unknown) {
+  const requestId = crypto.randomUUID()
+  console.error(`[${scope}] requestId=${requestId}`, err)
+  return c.json({ error: 'Internal server error.', code: 'INTERNAL_ERROR', requestId }, 500)
+}
+
 export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
   const createStripe = deps?.createStripe ?? mkStripe
   const emailSender = deps?.emailSender ?? defaultSendEmail
@@ -433,8 +439,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.redirect(res.url, 303)
     } catch (err) {
-      console.error('[v1/checkout]', err)
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500)
+      return internalErrorResponse(c, 'v1/checkout', err)
     }
   })
 
@@ -454,8 +459,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.redirect(res.url, 303)
     } catch (err) {
-      console.error('[v1/checkout/plan]', err)
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500)
+      return internalErrorResponse(c, 'v1/checkout/plan', err)
     }
   })
 
@@ -500,8 +504,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status)
       return c.json({ sessionId: res.sessionId, url: res.url, planCode: res.planCode }, 201)
     } catch (err) {
-      console.error('[v1/checkout-sessions]', err)
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500)
+      return internalErrorResponse(c, 'v1/checkout-sessions', err)
     }
   })
 
@@ -859,8 +862,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
       return c.json({ url: portal.url })
     } catch (err) {
-      console.error('[v1/portal]', err)
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500)
+      return internalErrorResponse(c, 'v1/portal', err)
     }
   })
 

@@ -15,17 +15,26 @@ import {
   getProduct,
   insertLicense,
   listActivationsByLicense,
+  listAdminAuditLogs,
   listDonations,
   listFulfillmentDeliveries,
   listLicenses,
   listOrders,
   listPlansByProduct,
   listProducts,
+  productHasHistory,
   updateLicenseStatusByKey,
   updatePlan,
   updateProduct,
+  writeAdminAuditLog,
 } from '../db.ts'
-import { clearAdminSession, isAdminRequest, setAdminSession } from '../services/admin-auth.ts'
+import {
+  clearAdminSession,
+  isAdminRequest,
+  isSameOriginAdminRequest,
+  revokeAdminSession,
+  setAdminSession,
+} from '../services/admin-auth.ts'
 import { deliverFulfillmentByEventId } from '../services/fulfillment.ts'
 import { generateKey } from '../services/license-keys.ts'
 import {
@@ -157,12 +166,38 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (!(await isAdminRequest(c))) {
       return c.json({ error: 'Forbidden' }, 403)
     }
+    if (!isSameOriginAdminRequest(c)) {
+      return c.json({ error: 'Forbidden: cross-origin admin request blocked.', code: 'CSRF_ORIGIN_MISMATCH' }, 403)
+    }
     return null
+  }
+
+  const logAudit = async (
+    c: Context<AppEnv>,
+    action: string,
+    targetType: string,
+    targetId?: string | null,
+    detail?: Record<string, unknown>,
+  ) => {
+    try {
+      await writeAdminAuditLog(c.env.DB, {
+        action,
+        targetType,
+        targetId,
+        detail,
+        ip: getClientIp(c),
+      })
+    } catch (err) {
+      console.error('[admin/audit]', err)
+    }
   }
 
   router.get('/admin', async (c) => c.html(adminPage(await isAdminRequest(c))))
 
   router.post('/admin/login', async (c) => {
+    if (!isSameOriginAdminRequest(c)) {
+      return c.json({ error: 'Forbidden: cross-origin admin request blocked.', code: 'CSRF_ORIGIN_MISMATCH' }, 403)
+    }
     const ip = getClientIp(c)
     const rl = await checkRateLimit(c.env.DB, `admin_login:${ip}`, 10, 15 * 60, nowFn().getTime())
     if (!rl.allowed) {
@@ -175,11 +210,17 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     }
 
     await setAdminSession(c)
+    await logAudit(c, 'admin.login', 'session', null)
     return c.json({ ok: true })
   })
 
-  router.post('/admin/logout', (c) => {
+  router.post('/admin/logout', async (c) => {
+    if (!isSameOriginAdminRequest(c)) {
+      return c.json({ error: 'Forbidden: cross-origin admin request blocked.', code: 'CSRF_ORIGIN_MISMATCH' }, 403)
+    }
+    await revokeAdminSession(c)
     clearAdminSession(c)
+    await logAudit(c, 'admin.logout', 'session', null)
     return c.json({ ok: true })
   })
 
@@ -362,6 +403,15 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if ('kind' in body) {
       const kind = parseProductKind(body.kind)
       if (!kind) return c.json({ error: 'kind must be license, digital, or donation.' }, 400)
+      if (kind !== existing.kind && (await productHasHistory(c.env.DB, id))) {
+        return c.json(
+          {
+            error: 'Cannot change product kind after orders, licenses, or donations exist.',
+            code: 'PRODUCT_HAS_HISTORY',
+          },
+          409,
+        )
+      }
       fields.push('kind')
       values.push(kind)
     }
@@ -503,6 +553,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (fields.length === 0) return c.json({ error: 'No valid fields to update.' }, 400)
 
     await updateProduct(c.env.DB, id, fields, values)
+    await logAudit(c, 'product.update', 'product', id, { fields })
     return c.json({ ok: true })
   })
 
@@ -528,6 +579,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const encrypted = await encryptProjectSecret(secret, masterKey)
 
     await updateProduct(c.env.DB, id, ['fulfillment_secret_enc'], [encrypted])
+    await logAudit(c, 'product.rotate_fulfillment_secret', 'product', id)
     return c.json({ ok: true, productId: id, secret })
   })
 
@@ -554,6 +606,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const encrypted = await encryptProjectSecret(apiKey, masterKey)
 
     await updateProduct(c.env.DB, id, ['api_key_enc', 'api_key_prefix'], [encrypted, prefix])
+    await logAudit(c, 'product.rotate_api_key', 'product', id, { prefix })
     return c.json({ ok: true, productId: id, apiKey, prefix })
   })
 
@@ -562,6 +615,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     if (denied) return denied
 
     await deactivateProduct(c.env.DB, c.req.param('id'))
+    await logAudit(c, 'product.delete', 'product', c.req.param('id'))
     return c.json({ ok: true })
   })
 
@@ -1112,6 +1166,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     })
 
     if (!inserted) return c.json({ error: 'License could not be created.' }, 409)
+    await logAudit(c, 'license.issue', 'license', key, { productId, planCode, mode })
     return c.json(
       { ok: true, key, productId, planCode, mode, entitlements, email, maxActivations: effectiveMax, expiresAt },
       201,
@@ -1125,6 +1180,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const key = c.req.param('key').trim().toUpperCase()
     const changes = await updateLicenseStatusByKey(c.env.DB, key, 'revoked')
     if (!changes) return c.json({ error: 'License key not found.' }, 404)
+    await logAudit(c, 'license.revoke', 'license', key)
     return c.json({ ok: true })
   })
 
@@ -1135,6 +1191,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
     const key = c.req.param('key').trim().toUpperCase()
     const changes = await updateLicenseStatusByKey(c.env.DB, key, 'active')
     if (!changes) return c.json({ error: 'License key not found.' }, 404)
+    await logAudit(c, 'license.restore', 'license', key)
     return c.json({ ok: true })
   })
 
@@ -1156,6 +1213,7 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
 
     const changes = await deleteActivationById(c.env.DB, c.req.param('id'))
     if (!changes) return c.json({ error: 'Activation not found.' }, 404)
+    await logAudit(c, 'activation.delete', 'activation', c.req.param('id'))
     return c.json({ ok: true })
   })
 
@@ -1237,6 +1295,14 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       ok: result.status === 'delivered' || result.status === 'already_delivered',
       result,
     })
+  })
+
+  router.get('/admin/api/audit-logs', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const logs = await listAdminAuditLogs(c.env.DB, parseLimit(c.req.query('limit')))
+    return c.json({ logs, count: logs.length })
   })
 
   // ── Donations ──────────────────────────────────────────────────────────────

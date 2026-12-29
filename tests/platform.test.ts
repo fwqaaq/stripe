@@ -50,6 +50,7 @@ const MIGRATION_0004 = readFileSync(resolve(process.cwd(), 'migrations/0004_orde
 const MIGRATION_0005 = readFileSync(resolve(process.cwd(), 'migrations/0005_checkout_visibility.sql'), 'utf8')
 const MIGRATION_0006 = readFileSync(resolve(process.cwd(), 'migrations/0006_checkout_branding.sql'), 'utf8')
 const MIGRATION_0007 = readFileSync(resolve(process.cwd(), 'migrations/0007_product_api_key.sql'), 'utf8')
+const MIGRATION_0008 = readFileSync(resolve(process.cwd(), 'migrations/0008_admin_audit_and_revocation.sql'), 'utf8')
 
 const MIGRATION_SQL = [
   MIGRATION_0001,
@@ -59,6 +60,7 @@ const MIGRATION_SQL = [
   MIGRATION_0005,
   MIGRATION_0006,
   MIGRATION_0007,
+  MIGRATION_0008,
 ].join('\n')
 
 function createMockD1(): D1Database {
@@ -424,7 +426,7 @@ describe('Stripe Billing Platform v2', () => {
     const successRes = await h.req('/p/app-x/success?session_id=cs_test_1')
     assert.equal(successRes.status, 200)
     const successHtml = await successRes.text()
-    const keyMatch = successHtml.match(/APPX-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/)
+    const keyMatch = successHtml.match(/APPX-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}/)
     assert.ok(keyMatch, 'expected generated license key on success page')
     const licenseKey = keyMatch[0]
     assert.ok(successHtml.includes(`ACTIVATE:${encodeURIComponent(licenseKey)}`))
@@ -4051,5 +4053,363 @@ describe('Phase 2 Security Hardening', () => {
       ).status,
       429,
     )
+  })
+})
+
+describe('Stripe v2 Platform — Phase 3 security hardening & governance', () => {
+  it('revokes admin JWT on logout, enforces same-origin CSRF check, and records redacted audit logs', async () => {
+    const h = createHarness({
+      masterKey: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+    })
+
+    // 1. Login sets HttpOnly admin session cookie
+    const loginRes = await h.req('/admin/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://stripe.test.dev',
+      },
+      body: JSON.stringify({ secret: h.env.ADMIN_SECRET }),
+    })
+    assert.equal(loginRes.status, 200)
+    const setCookie = loginRes.headers.get('set-cookie') ?? ''
+    const cookiePair = setCookie.split(';')[0]
+    assert.ok(cookiePair, 'expected admin session cookie')
+
+    // 2. Cookie works for reading products
+    const okList = await h.req('/admin/api/products', {
+      headers: { Cookie: cookiePair },
+    })
+    assert.equal(okList.status, 200)
+
+    // 3. Cross-origin mutating request with Cookie is blocked (403 CSRF_ORIGIN_MISMATCH)
+    const csrfBlocked = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: 'https://evil.example.com',
+      },
+      body: JSON.stringify({ id: 'csrf-test', name: 'Evil', kind: 'license' }),
+    })
+    assert.equal(csrfBlocked.status, 403)
+    const csrfBody = (await csrfBlocked.json()) as { code?: string }
+    assert.equal(csrfBody.code, 'CSRF_ORIGIN_MISMATCH')
+
+    // 4. Same-origin mutating request with Cookie succeeds
+    const createRes = await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookiePair,
+        Origin: 'https://stripe.test.dev',
+      },
+      body: JSON.stringify({ id: 'audit-prod', name: 'Audit Prod', kind: 'license', key_prefix: 'AUDP' }),
+    })
+    assert.equal(createRes.status, 201)
+
+    // 5. Non-browser X-Admin-Secret bypasses same-origin check
+    const secretUpdate = await h.req('/admin/api/products/audit-prod', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Secret': h.env.ADMIN_SECRET,
+        Origin: 'https://external-cli.example.com',
+      },
+      body: JSON.stringify({ name: 'Audit Prod Updated' }),
+    })
+    assert.equal(secretUpdate.status, 200)
+
+    // 6. Rotate API key and verify audit log does NOT store plaintext key
+    const rotateRes = await h.req('/admin/api/products/audit-prod/api-key', {
+      method: 'POST',
+      headers: {
+        Cookie: cookiePair,
+        Origin: 'https://stripe.test.dev',
+      },
+    })
+    assert.equal(rotateRes.status, 200)
+    const rotated = (await rotateRes.json()) as { apiKey: string }
+    assert.ok(rotated.apiKey.length > 10)
+
+    // 7. Logout revokes JWT jti
+    const logoutRes = await h.req('/admin/logout', {
+      method: 'POST',
+      headers: {
+        Cookie: cookiePair,
+        Origin: 'https://stripe.test.dev',
+      },
+    })
+    assert.equal(logoutRes.status, 200)
+
+    // 8. Reusing old Cookie now fails with 403
+    const afterLogout = await h.req('/admin/api/products', {
+      headers: { Cookie: cookiePair },
+    })
+    assert.equal(afterLogout.status, 403)
+
+    // 9. Audit logs contain expected actions and no plaintext API key
+    const logsRes = await h.req('/admin/api/audit-logs', {
+      headers: { 'X-Admin-Secret': h.env.ADMIN_SECRET },
+    })
+    assert.equal(logsRes.status, 200)
+    const logsBody = (await logsRes.json()) as {
+      logs: Array<{ action: string; target_type: string; target_id: string | null; detail_json: string }>
+    }
+    const actions = logsBody.logs.map((l) => l.action)
+    assert.ok(actions.includes('admin.login'))
+    assert.ok(actions.includes('product.update'))
+    assert.ok(actions.includes('product.rotate_api_key'))
+    assert.ok(actions.includes('admin.logout'))
+    const rawLogs = JSON.stringify(logsBody.logs)
+    assert.ok(!rawLogs.includes(rotated.apiKey), 'audit log must not expose plaintext API key')
+  })
+
+  it('issues 128-bit license keys while preserving compatibility with legacy 64-bit keys', async () => {
+    const h = createHarness()
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Secret': h.env.ADMIN_SECRET }
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'entropy-app', name: 'Entropy App', kind: 'license', key_prefix: 'ENTP' }),
+    })
+
+    // New license key is 128-bit: PREFIX-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX
+    const issueRes = await h.req('/admin/api/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        productId: 'entropy-app',
+        email: 'user@example.com',
+        entitlements: ['pro'],
+      }),
+    })
+    assert.equal(issueRes.status, 201)
+    const issued = (await issueRes.json()) as { key: string }
+    assert.match(issued.key, /^ENTP-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}$/)
+
+    // Verify new key works
+    const verifyNew = await h.req('/v1/licenses/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'entropy-app', licenseKey: issued.key }),
+    })
+    assert.equal(verifyNew.status, 200)
+    assert.equal(((await verifyNew.json()) as { valid: boolean }).valid, true)
+
+    // Legacy 64-bit key inserted directly still verifies cleanly
+    const legacyKey = 'ENTP-ABCD-1234-EF56-7890'
+    await h.env.DB.prepare(
+      `INSERT INTO licenses (key, product_id, plan_code, mode, status, email, entitlements, max_activations)
+       VALUES (?, 'entropy-app', 'legacy', 'payment', 'active', 'legacy@example.com', '["pro"]', NULL)`,
+    )
+      .bind(legacyKey)
+      .run()
+
+    const verifyLegacy = await h.req('/v1/licenses/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'entropy-app', licenseKey: legacyKey }),
+    })
+    assert.equal(verifyLegacy.status, 200)
+    assert.equal(((await verifyLegacy.json()) as { valid: boolean }).valid, true)
+  })
+
+  it('forbids changing product kind when orders, licenses, or donations exist', async () => {
+    const h = createHarness()
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Secret': h.env.ADMIN_SECRET }
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'kind-guard', name: 'Kind Guard', kind: 'license', key_prefix: 'KGRD' }),
+    })
+
+    // No history yet -> changing kind is allowed
+    const allowedPatch = await h.req('/admin/api/products/kind-guard', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ kind: 'digital' }),
+    })
+    assert.equal(allowedPatch.status, 200)
+
+    // Switch back to license and issue a license so product now has history
+    await h.req('/admin/api/products/kind-guard', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ kind: 'license' }),
+    })
+    const issueRes = await h.req('/admin/api/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ productId: 'kind-guard', email: 'buyer@example.com' }),
+    })
+    assert.equal(issueRes.status, 201)
+
+    // Changing kind now returns 409 PRODUCT_HAS_HISTORY
+    const blockedPatch = await h.req('/admin/api/products/kind-guard', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ kind: 'digital' }),
+    })
+    assert.equal(blockedPatch.status, 409)
+    const errBody = (await blockedPatch.json()) as { code?: string }
+    assert.equal(errBody.code, 'PRODUCT_HAS_HISTORY')
+  })
+
+  it('sanitizes 500 responses with requestId without leaking internal error details', async () => {
+    const h = createHarness({
+      masterKey: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+    })
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Secret': h.env.ADMIN_SECRET }
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'err-prod', name: 'Err Prod', kind: 'license', key_prefix: 'ERRP' }),
+    })
+    await h.req('/admin/api/products/err-prod/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'p1',
+        name: 'Plan 1',
+        mode: 'payment',
+        stripe_price_id: 'price_err_1',
+        amount_cents: 500,
+        currency: 'usd',
+      }),
+    })
+    const keyRes = await h.req('/admin/api/products/err-prod/api-key', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    const { apiKey } = (await keyRes.json()) as { apiKey: string }
+
+    // Verify /v1/checkout-sessions sanitizes internal errors with requestId
+    const brokenApp = createApp({
+      createStripe: () =>
+        ({
+          checkout: {
+            sessions: {
+              async create() {
+                throw new Error('SECRET_DB_PASSWORD=leaked_value_12345')
+              },
+            },
+          },
+        }) as unknown as Stripe,
+      emailSender: async () => {},
+    })
+    const errRes = await brokenApp.request(
+      '/v1/checkout-sessions',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ productId: 'err-prod', planCode: 'p1' }),
+      },
+      h.env,
+    )
+    assert.equal(errRes.status, 500)
+    const errJson = (await errRes.json()) as { error: string; code?: string; requestId?: string }
+    assert.equal(errJson.code, 'INTERNAL_ERROR')
+    assert.equal(errJson.error, 'Internal server error.')
+    assert.ok(errJson.requestId && errJson.requestId.length > 10)
+    assert.ok(!JSON.stringify(errJson).includes('leaked_value_12345'))
+  })
+
+  it('does not overwrite orders.fulfillment_status = delivered when a later lifecycle webhook fails', async () => {
+    let downstreamMode: '200' | '500' = '200'
+    const h = createHarness({
+      masterKey: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+      fetchImpl: async () => new Response(downstreamMode === '200' ? 'ok' : 'down', { status: downstreamMode === '200' ? 200 : 500 }),
+    })
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Admin-Secret': h.env.ADMIN_SECRET }
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'dig-keep',
+        name: 'Digital Keep',
+        kind: 'digital',
+        fulfillment_webhook_url: 'https://downstream.example.com/hook',
+      }),
+    })
+    await h.req('/admin/api/products/dig-keep/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'pack',
+        name: 'Pack',
+        mode: 'payment',
+        stripe_price_id: 'price_dig_keep',
+        amount_cents: 1000,
+        currency: 'usd',
+      }),
+    })
+    const secRes = await h.req('/admin/api/products/dig-keep/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(secRes.status, 200)
+
+    const session = {
+      id: 'cs_keep_1',
+      mode: 'payment',
+      payment_status: 'paid',
+      currency: 'usd',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      customer_details: { email: 'buyer@example.com' },
+      customer: 'cus_keep_1',
+      payment_intent: 'pi_keep_1',
+      line_items: { data: [{ price: { id: 'price_dig_keep', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }] },
+      metadata: { product_id: 'dig-keep', plan_code: 'pack', plan_id: 'dig-keep:pack', plan_name: 'Pack' },
+    }
+    h.checkoutSessions.set('cs_keep_1', session)
+    h.setNextEvent({
+      id: 'evt_keep_fulfill',
+      type: 'checkout.session.completed',
+      data: { object: session },
+    })
+    const fulfillRes = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(fulfillRes.status, 200)
+
+    const beforeOrder = await h.env.DB.prepare(`SELECT id, fulfillment_status FROM orders WHERE stripe_session_id = 'cs_keep_1'`)
+      .first<{ id: string; fulfillment_status: string }>()
+    assert.equal(beforeOrder?.fulfillment_status, 'delivered')
+
+    // Now downstream fails on refund webhook
+    downstreamMode = '500'
+    h.charges.set('ch_keep_1', {
+      id: 'ch_keep_1',
+      payment_intent: 'pi_keep_1',
+      amount: 1000,
+      amount_refunded: 1000,
+    })
+    h.setNextEvent({
+      id: 'evt_keep_refund',
+      type: 'charge.refunded',
+      data: { object: { id: 'ch_keep_1', payment_intent: 'pi_keep_1', amount: 1000, amount_refunded: 1000 } },
+    })
+    const refundRes = await h.req('/webhook', {
+      method: 'POST',
+      headers: { 'stripe-signature': 'valid_sig' },
+      body: '{}',
+    })
+    assert.equal(refundRes.status, 502)
+
+    // Fulfillment status MUST remain 'delivered'
+    const afterOrder = await h.env.DB.prepare(`SELECT fulfillment_status FROM orders WHERE stripe_session_id = 'cs_keep_1'`)
+      .first<{ fulfillment_status: string }>()
+    assert.equal(afterOrder?.fulfillment_status, 'delivered')
   })
 })
