@@ -12,7 +12,7 @@ import {
 import type { License, LicenseVerifyCode } from '../types.ts'
 import { parseEntitlements } from './security.ts'
 
-export type VerifyLicenseResult =
+type VerifyLicenseResult =
   | {
       valid: true
       code: 'OK'
@@ -34,7 +34,7 @@ export type VerifyLicenseResult =
       activations?: { used: number; max: number | null }
     }
 
-export function evaluateLicenseState(
+function evaluateLicenseState(
   license: License,
   now: Date = new Date(),
 ): { ok: true } | { ok: false; code: Exclude<LicenseVerifyCode, 'OK'>; message: string } {

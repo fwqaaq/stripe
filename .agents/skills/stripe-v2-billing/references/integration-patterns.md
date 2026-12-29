@@ -123,7 +123,7 @@ export async function verifyLicenseWithFallback(
 
 适用于不发放 License Key、由下游业务系统自行发放积分、充值、会员直充或数字资产的 `kind = "digital"` 项目。
 
-### 1. 平台侧初始化（固定价档 + 履约密钥）
+### 1. 平台侧初始化（固定价档 + 履约签名密钥 + API key）
 
 ```bash
 STRIPE_BASE="https://billing.example.com"
@@ -143,8 +143,12 @@ curl -fsS -X POST "$STRIPE_BASE/admin/api/products" \
     "fulfillment_redirect_url": "https://shop.example.com/checkout/success?session_id={{session_id}}&order_id={{order_id}}&item_id={{external_item_id}}"
   }'
 
-# 2. 生成或轮换项目独立履约密钥（需先配置 FULFILLMENT_MASTER_KEY；明文仅返回一次）
+# 2. 生成或轮换项目独立履约签名密钥（仅 Push Webhook HMAC 签名；需先配置 FULFILLMENT_MASTER_KEY；明文仅返回一次）
 curl -fsS -X POST "$STRIPE_BASE/admin/api/products/shopanything/fulfillment-secret" \
+  -H "X-Admin-Secret: $ADMIN_SECRET"
+
+# 2b. 生成项目独立 API key（Pull 查单 / API-only 结账 / status 的 Bearer 鉴权；明文仅返回一次）
+curl -fsS -X POST "$STRIPE_BASE/admin/api/products/shopanything/api-key" \
   -H "X-Admin-Secret: $ADMIN_SECRET"
 
 # 3. 预建固定价档（下游商品按原价映射到对应固定 planCode）
@@ -208,7 +212,7 @@ const pullRes = await fetch(
   `${STRIPE_BASE}/v1/orders/by-session/${encodeURIComponent(sessionId)}`,
   {
     headers: {
-      Authorization: `Bearer ${SHOPANYTHING_FULFILLMENT_SECRET}`,
+      Authorization: `Bearer ${SHOPANYTHING_API_KEY}`,
     },
   },
 )
@@ -232,6 +236,11 @@ if (pullRes.ok) {
    npx wrangler d1 execute stripe-v2 --remote --file=migrations/0001_v2_initial.sql
    npx wrangler d1 execute stripe-v2 --remote --file=migrations/0002_plan_pricing.sql
    npx wrangler d1 execute stripe-v2 --remote --file=migrations/0003_orders_and_fulfillment.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0004_order_email_sent_at.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0005_checkout_visibility.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0006_checkout_branding.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0007_product_api_key.sql
+   npx wrangler d1 execute stripe-v2 --remote --file=migrations/0008_admin_audit_and_revocation.sql
    ```
 2. **必须配置的 Secrets**：
    `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`RESEND_API_KEY`、`ADMIN_SECRET`；启用外部履约 / `digital` 项目时必须额外配置 `FULFILLMENT_MASTER_KEY`（32 字节以上高熵随机字符串）。

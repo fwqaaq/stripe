@@ -20,9 +20,7 @@ import {
   updateDonationStatusByPaymentIntent,
   updateDonationStatusBySubId,
   updateLicenseStatusByKey,
-  updateLicenseStatusByPaymentIntent,
   updateOrderStatus,
-  updateOrderStatusByPaymentIntent,
   updateOrderStatusBySubId,
 } from '../db.ts'
 import { defaultSendEmail } from '../services/email.ts'
@@ -31,7 +29,7 @@ import {
   isRetryableFulfillmentFailure,
   type DeliverFulfillmentResult,
 } from '../services/fulfillment.ts'
-import { parseEntitlements } from '../services/security.ts'
+import { parseEntitlements, safeWaitUntil } from '../services/security.ts'
 import {
   extractInvoiceSubscriptionId,
   extractSubscriptionPeriodEnd,
@@ -43,18 +41,6 @@ import {
 } from '../services/stripe.ts'
 import type { AppEnv, FulfillmentEventType, LicenseStatus, Order, OrderStatus } from '../types.ts'
 import type { RouteDeps } from './v1.ts'
-
-function safeWaitUntil(c: Context<AppEnv>): ((promise: Promise<unknown>) => void) | undefined {
-  try {
-    const ctx = c.executionCtx
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      return (p) => ctx.waitUntil(p)
-    }
-  } catch {
-    // Non-Worker test context
-  }
-  return undefined
-}
 
 function mapLicenseStatusToOrderStatus(status: LicenseStatus): OrderStatus {
   if (status === 'past_due') return 'past_due'
@@ -69,9 +55,6 @@ export function createWebhookRoutes(deps?: RouteDeps): Hono<AppEnv> {
   const emailSender = deps?.emailSender ?? defaultSendEmail
   const nowFn = deps?.now ?? (() => new Date())
   const router = new Hono<AppEnv>()
-
-  void updateLicenseStatusByPaymentIntent
-  void updateOrderStatusByPaymentIntent
 
   async function resolveSubscriptionIdFromPayment(
     stripe: Stripe,

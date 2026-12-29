@@ -18,7 +18,7 @@ import {
   checkRateLimit,
   decryptProjectSecret,
   getClientIp,
-  isFulfillmentSecretApiAuthAllowed,
+  safeWaitUntil,
   parseAllowedOrigins,
   parseEntitlements,
   parseStatusTokenMeta,
@@ -67,18 +67,6 @@ function serializePublicPlan(plan: Plan) {
     entitlements: parseEntitlements(plan.entitlements),
     maxActivations: plan.max_activations,
   }
-}
-
-function safeWaitUntil(c: Context<AppEnv>): ((promise: Promise<unknown>) => void) | undefined {
-  try {
-    const ctx = c.executionCtx
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      return (p) => ctx.waitUntil(p)
-    }
-  } catch {
-    // Non-Worker test context
-  }
-  return undefined
 }
 
 function internalErrorResponse(c: Context<AppEnv>, scope: string, err: unknown) {
@@ -210,45 +198,31 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
           code: 'FULFILLMENT_MASTER_KEY_NOT_CONFIGURED',
         }
       }
-      const allowFulfillmentFallback = isFulfillmentSecretApiAuthAllowed(c.env)
-      const encryptedSecrets = [
-        product.api_key_enc,
-        allowFulfillmentFallback ? product.fulfillment_secret_enc : null,
-      ].filter((v): v is string => Boolean(v))
-
-      if (encryptedSecrets.length === 0) {
+      if (!product.api_key_enc) {
         return {
           ok: false as const,
           status: product.public_checkout === 0 ? (503 as const) : (401 as const),
           error:
             product.public_checkout === 0
-              ? 'API key or fulfillment secret is not configured for this API-only product.'
+              ? 'API key is not configured for this API-only product.'
               : 'Unauthorized.',
-          code: product.public_checkout === 0 ? 'FULFILLMENT_SECRET_NOT_CONFIGURED' : 'UNAUTHORIZED',
+          code: product.public_checkout === 0 ? 'API_KEY_NOT_CONFIGURED' : 'UNAUTHORIZED',
         }
       }
 
       let matched = false
-      let decryptError = false
-      for (const encryptedSecret of encryptedSecrets) {
-        try {
-          const expectedSecret = await decryptProjectSecret(encryptedSecret, masterKey)
-          if (verifyBearerSecret(params.authHeader, expectedSecret)) {
-            matched = true
-          }
-        } catch {
-          decryptError = true
+      try {
+        const expectedSecret = await decryptProjectSecret(product.api_key_enc, masterKey)
+        matched = verifyBearerSecret(params.authHeader, expectedSecret)
+      } catch {
+        return {
+          ok: false as const,
+          status: 500 as const,
+          error: 'Failed to verify product API key.',
+          code: 'API_KEY_DECRYPT_FAILED',
         }
       }
       if (!matched) {
-        if (decryptError) {
-          return {
-            ok: false as const,
-            status: 500 as const,
-            error: 'Failed to verify product API key or fulfillment secret.',
-            code: 'FULFILLMENT_SECRET_DECRYPT_FAILED',
-          }
-        }
         return { ok: false as const, status: 401 as const, error: 'Unauthorized.', code: 'UNAUTHORIZED' }
       }
       authenticated = true
@@ -515,29 +489,17 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
   ): Promise<string | null> {
     const trimmedKey = env.FULFILLMENT_MASTER_KEY?.trim()
     if (!authHeader || !trimmedKey) return null
-    const allowFulfillmentFallback = isFulfillmentSecretApiAuthAllowed(env)
     const candidates = await listProductsWithApiAuthSecrets(db)
     let authedProductId: string | null = null
     for (const candidate of candidates) {
-      if (candidate.api_key_enc) {
-        try {
-          const plaintextApiKey = await decryptProjectSecret(candidate.api_key_enc, trimmedKey)
-          if (verifyBearerSecret(authHeader, plaintextApiKey)) {
-            authedProductId = candidate.id
-          }
-        } catch {
-          // Ignore malformed/unreadable secret entries for non-matching products
+      if (!candidate.api_key_enc) continue
+      try {
+        const plaintextApiKey = await decryptProjectSecret(candidate.api_key_enc, trimmedKey)
+        if (verifyBearerSecret(authHeader, plaintextApiKey)) {
+          authedProductId = candidate.id
         }
-      }
-      if (allowFulfillmentFallback && candidate.fulfillment_secret_enc) {
-        try {
-          const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, trimmedKey)
-          if (verifyBearerSecret(authHeader, plaintextSecret)) {
-            authedProductId = candidate.id
-          }
-        } catch {
-          // Ignore malformed/unreadable secret entries for non-matching products
-        }
+      } catch {
+        // Ignore malformed/unreadable secret entries for non-matching products
       }
     }
     return authedProductId
@@ -865,9 +827,6 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       return internalErrorResponse(c, 'v1/portal', err)
     }
   })
-
-  // Keep plan lookup helper referenced cleanly if needed in future
-  void getPlanByCode
 
   return router
 }

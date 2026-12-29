@@ -14,7 +14,7 @@ type AdminJwtPayload = {
   exp: number
 }
 
-export function isAdminSecretHeaderValid(c: Context<AppEnv>): boolean {
+function isAdminSecretHeaderValid(c: Context<AppEnv>): boolean {
   const adminSecret = c.env.ADMIN_SECRET
   if (!adminSecret) return false
   const secret = c.req.header('x-admin-secret')

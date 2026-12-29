@@ -49,7 +49,6 @@ import {
   checkRateLimit,
   encryptProjectSecret,
   getClientIp,
-  isFulfillmentSecretApiAuthAllowed,
   isValidSlug,
   normalizeMaxActivations,
   normalizePrefix,
@@ -316,8 +315,8 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       if (parsedFlag === 0) {
         return c.json(
           {
-            error: 'Generate a fulfillment secret before enabling API-only checkout.',
-            code: 'FULFILLMENT_SECRET_REQUIRED',
+            error: 'Generate an API key before enabling API-only checkout.',
+            code: 'API_KEY_REQUIRED',
           },
           400,
         )
@@ -529,14 +528,11 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       if (parsedFlag === 'invalid') {
         return c.json({ error: 'public_checkout must be a boolean or 0/1.' }, 400)
       }
-      const hasApiAuthSecret =
-        Boolean(existing.api_key_enc) ||
-        (isFulfillmentSecretApiAuthAllowed(c.env) && Boolean(existing.fulfillment_secret_enc))
-      if (parsedFlag === 0 && !hasApiAuthSecret) {
+      if (parsedFlag === 0 && !existing.api_key_enc) {
         return c.json(
           {
-            error: 'Generate an API key or fulfillment secret before enabling API-only checkout.',
-            code: 'FULFILLMENT_SECRET_REQUIRED',
+            error: 'Generate an API key before enabling API-only checkout.',
+            code: 'API_KEY_REQUIRED',
           },
           400,
         )

@@ -179,19 +179,24 @@ export function normalizeMaxActivations(value: unknown): number | null | 'invali
   return num
 }
 
+export function safeWaitUntil(c: Context<AppEnv>): ((promise: Promise<unknown>) => void) | undefined {
+  try {
+    const ctx = c.executionCtx
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      return (p) => ctx.waitUntil(p)
+    }
+  } catch {
+    // Non-Worker test context
+  }
+  return undefined
+}
+
 export function getClientIp(c: Context<AppEnv>): string {
   const cfIp = c.req.header('cf-connecting-ip')?.trim()
   if (cfIp) return cfIp
   const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim()
   if (forwarded) return forwarded
   return 'unknown'
-}
-
-export function isFulfillmentSecretApiAuthAllowed(
-  env: Pick<Bindings, 'ALLOW_FULFILLMENT_SECRET_API_AUTH'>,
-): boolean {
-  const flag = env.ALLOW_FULFILLMENT_SECRET_API_AUTH?.trim().toLowerCase()
-  return flag !== 'false' && flag !== '0'
 }
 
 export async function checkRateLimit(
@@ -491,7 +496,7 @@ export function verifyBearerSecret(
   return timingSafeEqual(provided, expectedSecret)
 }
 
-export const STATUS_TOKEN_TTL_SECONDS = 15 * 60
+const STATUS_TOKEN_TTL_SECONDS = 15 * 60
 
 async function deriveStatusTokenKey(
   env: Pick<Bindings, 'FULFILLMENT_MASTER_KEY' | 'ADMIN_SECRET'>,

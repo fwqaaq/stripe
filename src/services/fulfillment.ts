@@ -22,8 +22,8 @@ import {
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
-export const DEFAULT_FULFILLMENT_TIMEOUT_MS = 10_000
-export const DEFAULT_FULFILLMENT_LEASE_SECONDS = 15
+const DEFAULT_FULFILLMENT_TIMEOUT_MS = 10_000
+const DEFAULT_FULFILLMENT_LEASE_SECONDS = 15
 
 export function buildFulfillmentEventId(
   eventType: FulfillmentEventType,
@@ -102,7 +102,7 @@ export function buildFulfillmentOrderPayload(
   }
 }
 
-export function buildFulfillmentWebhookPayload(params: {
+function buildFulfillmentWebhookPayload(params: {
   eventId: string
   event: FulfillmentEventType
   order: Order

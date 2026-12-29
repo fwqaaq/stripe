@@ -36,7 +36,12 @@ description: >-
    - `migrations/0001_v2_initial.sql`
    - `migrations/0002_plan_pricing.sql`
    - `migrations/0003_orders_and_fulfillment.sql`
-3. 通过 Wrangler 注入必需机密变量（禁止写入仓库）：`STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`RESEND_API_KEY`、`ADMIN_SECRET`；若需启用外部履约密钥（`digital` 或外部 Webhook），额外注入 `FULFILLMENT_MASTER_KEY`（32 字节以上高熵随机字符串，用于 AES-GCM 加密各项目 `fulfillment_secret`）。
+   - `migrations/0004_order_email_sent_at.sql`
+   - `migrations/0005_checkout_visibility.sql`
+   - `migrations/0006_checkout_branding.sql`
+   - `migrations/0007_product_api_key.sql`
+   - `migrations/0008_admin_audit_and_revocation.sql`
+3. 通过 Wrangler 注入必需机密变量（禁止写入仓库）：`STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`、`RESEND_API_KEY`、`ADMIN_SECRET`；若需启用外部履约密钥（`digital` 或外部 Webhook），额外注入 `FULFILLMENT_MASTER_KEY`（32 字节以上高熵随机字符串，用于 AES-GCM 加密各项目 `fulfillment_secret` 与 `api_key`）。
 4. 在 Stripe Dashboard 启用 Customer Portal 并新增 `/webhook`（订阅 8 类生命周期事件）。
 
 ### 2. 创建项目与套餐（`/admin` 或 `/admin/api/*`）
@@ -50,7 +55,7 @@ description: >-
    - `allowed_origins`：浏览器或前端自定义跳转所需的精确 Origin 列表（逗号分隔，不含末尾 `/`）；
    - `activation_redirect_template`：`license` 成功页一键激活链接模板（如 `shortcuts://run-shortcut?name=...&input=text&text=LICENSE:{{key}}`，服务端会自动 `encodeURIComponent`）；
    - `fulfillment_webhook_url` / `fulfillment_redirect_url` / `send_buyer_email`：`digital`（或启用外部履约的项目）的回调地址（HTTPS 且受 SSRF 防护）、成功回跳模板（支持 `{{session_id}}`、`{{order_id}}`、`{{external_item_id}}`）与买家发信开关。
-2. 若项目需要外部履约推送或 Pull 查单，调用 `POST /admin/api/products/:id/fulfillment-secret` 生成项目独立履约密钥（明文仅返回一次，妥善保存至下游环境变量）。
+2. 若项目需要外部履约推送，调用 `POST /admin/api/products/:id/fulfillment-secret` 生成项目独立履约签名密钥（明文仅返回一次，仅用于 Push Webhook HMAC 签名）；若需要 Pull 查单、API-only 结账或 status 鉴权，另调用 `POST /admin/api/products/:id/api-key` 生成项目独立 API key（明文仅返回一次，妥善保存至下游环境变量）。启用 API-only（`public_checkout=0`）前必须先生成 API key。
 3. 调用 `POST /admin/api/products/:productId/plans` 创建套餐：
    - **自动建价模式**：传 `code`、`name`、`mode`（`'payment'` 或 `'subscription'`）、`amount`（主币种金额，如 `9.9`）、`currency`（如 `'usd'`）、`billing_interval`（`'day'|'week'|'month'|'year'`）、`entitlements`（数组，如 `['pro']`），平台自动在 Stripe 创建 Product 与 Price 并入库。
    - **绑定已有 Price 模式**：传 `stripe_price_id`（`price_xxx`）与 `sync_from_stripe: true` 自动同步金额周期。
@@ -73,7 +78,7 @@ description: >-
    - `order.amountSubtotal`（折前原价，而非允许优惠码折后的 `amountTotal`）及 `order.currency`、`order.quantity` 是否不低于预期商品原价总额。严禁只校验 `amountTotal` 或只校验已支付状态，否则可能被优惠码绕过或被篡改低价档购买高价商品。
 3. **Webhook 验签与幂等**：校验 `X-Stripe-V2-Signature: t=<ts>,v1=<hex>`（`HMAC-SHA256(secret, "${t}.${rawBody}")`，校验时间窗防重放），并以 `X-Stripe-V2-Event-Id`（及 `order.id`）做幂等去重。
 4. **错误码与 502 重试语义**：下游返回 `2xx` 标记为 `delivered`；若下游返回 `429`、`5xx` 或网络超时，平台在 `/webhook` 侧会返回 HTTP `502` 且**不落库 `webhook_events`**，触发 Stripe 按指数退避自动重推（也可在 `/admin` 或通过 `POST /admin/api/fulfillments/:eventId/retry` 手动重推）；下游返回其他 `4xx` 视为永久失败。
-5. **成功页 Pull 兜底**：当买家通过 `fulfillment_redirect_url` 回到业务成功页而 Webhook 尚未抵达时，下游后端使用 `Authorization: Bearer <fulfillment_secret>` 调用 `GET /v1/orders/by-session/:sessionId` 主动同步订单（同一套 `order` 校验与幂等发货逻辑）。
+5. **成功页 Pull 兜底**：当买家通过 `fulfillment_redirect_url` 回到业务成功页而 Webhook 尚未抵达时，下游后端使用 `Authorization: Bearer <api_key>` 调用 `GET /v1/orders/by-session/:sessionId` 主动同步订单（同一套 `order` 校验与幂等发货逻辑）。
 6. **退款与争议处理**：收到 `order.refunded` 或 `order.disputed` 时吊销已发放权益；收到 `order.partially_refunded` 时仅更新退款金额记录，**保留买家既有权益**。
 
 详细请求字段、错误码与 Webhook 载荷结构见 [api-reference.md](./references/api-reference.md)；可直接复用的客户端、下游服务端与运维脚本模板见 [integration-patterns.md](./references/integration-patterns.md)。
@@ -83,7 +88,7 @@ description: >-
 1. **国内服务器 / NAS 直连 `*.workers.dev` 超时或被重置**：中国大陆公共 DNS 对 `*.workers.dev` 存在污染与 TLS 阻断风险。**务必**为平台 Worker 绑定 Cloudflare Custom Domain（启用橙色云朵，例如 `https://stripe.example.com`），更新 `wrangler.toml` 中的 `BASE_URL` 并重新部署；业务客户端可同时配置主域名 + `*.workers.dev` 备用容灾。
 2. **浏览器提示 CORS 错误或 `INVALID_REDIRECT_URL`**：检查目标项目的 `allowed_origins` 是否精确匹配请求 `Origin`（含协议与端口，不能带末尾斜杠或路径）。服务端与 Apple 快捷指令无 `Origin` 请求不受此限。
 3. **测试时不要绕过 Webhook 幂等路径**：平台已通过 `GET /v1/checkout-sessions/:sessionId/status`、`GET /v1/orders/by-session/:sessionId` 与 `/p/:productId/success` 自动反查履约，切勿在业务库重复发卡或重复发货；修改套餐或调试后用测试库、管理员手工签发（`license`）或 `POST /admin/api/fulfillments/:eventId/retry`（`digital`）验证。
-4. **履约密钥轮换注意**：重新调用 `POST /admin/api/products/:id/fulfillment-secret` 会立即覆盖旧密文，旧密钥签名的历史重推与 Pull 查单会失效，需同步更新下游密钥环境变量。
+4. **履约密钥轮换注意**：重新调用 `POST /admin/api/products/:id/fulfillment-secret` 会立即覆盖旧密文，旧密钥签名的历史重推会失效（Pull 查单用 API key，不受影响；轮换 API key 则旧 key 的 Pull/结账/status 鉴权立即失效），需同步更新下游密钥环境变量。
 5. **本地测试不依赖线上账号**：项目自带基于 Node.js 24 内置 `node:sqlite` 的端到端测试套件。
 
 ## 验证清单
@@ -105,4 +110,4 @@ description: >-
    ```
 4. **闭环冒烟**：
    - `license` 项目：用后台签发的测试 License Key 调用 `POST /v1/licenses/activate` 与 `POST /v1/licenses/verify`，确认 `valid: true` 且 `code: "OK"`。
-   - `digital` 项目：用项目履约密钥调 `GET /v1/orders/by-session/:sessionId`（或查看 `/admin`「订单与履约」Tab），确认订单状态与投递记录符合预期。
+   - `digital` 项目：用项目 API key 调 `GET /v1/orders/by-session/:sessionId`（或查看 `/admin`「订单与履约」Tab），确认订单状态与投递记录符合预期。

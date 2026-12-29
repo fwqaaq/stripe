@@ -50,7 +50,7 @@ export function mkStripe(key: string): Stripe {
   })
 }
 
-export async function ensureStripeProduct(
+async function ensureStripeProduct(
   db: D1Database,
   stripe: Stripe,
   product: Product,
@@ -175,7 +175,7 @@ export function mapStripeSubscriptionStatus(status: string): LicenseStatus {
   return 'expired'
 }
 
-export function resolveCheckoutMode(session: Stripe.Checkout.Session): CheckoutMode {
+function resolveCheckoutMode(session: Stripe.Checkout.Session): CheckoutMode {
   return session.mode === 'subscription' ? 'subscription' : 'payment'
 }
 
@@ -246,7 +246,7 @@ async function triggerOrderFulfillmentIfConfigured(
   })
 }
 
-export type FulfillmentResult =
+type FulfillmentResult =
   | { status: 'unpaid' }
   | { status: 'ignored' }
   | {

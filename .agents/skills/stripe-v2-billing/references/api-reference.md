@@ -60,8 +60,8 @@
     - `donation`：`{ status: "ready", kind: "donation", productId, planCode, planName, email }`
   - 等待中或未支付：`{ status: "pending" }`。
 - **`GET /v1/orders/by-session/:sessionId`**（外部履约 Pull 查单）
-  - 鉴权：请求头必须携带 `Authorization: Bearer <per_product_fulfillment_secret>`（未提供、无效或未配置 `FULFILLMENT_MASTER_KEY` 返回 `401 UNAUTHORIZED`）。
-  - 行为：按履约密钥所属 `productId` 严格隔离；若 `orders` 表尚无该 `sessionId`，自动反查 Stripe Checkout Session 并在确认已支付后幂等入库（跨项目或未支付均返回 `404 ORDER_NOT_FOUND`）。
+  - 鉴权：请求头必须携带 `Authorization: Bearer <per_product_api_key>`（项目 API key；履约签名密钥仅用于 Push Webhook 验签）（未提供、无效或未配置 `FULFILLMENT_MASTER_KEY` 返回 `401 UNAUTHORIZED`）。
+  - 行为：按 API key 所属 `productId` 严格隔离；若 `orders` 表尚无该 `sessionId`，自动反查 Stripe Checkout Session 并在确认已支付后幂等入库（跨项目或未支付均返回 `404 ORDER_NOT_FOUND`）。
   - 成功返回 `200`（与履约 Webhook 中的 `order` 对象完全同构）：
     ```json
     {
@@ -180,7 +180,8 @@
   - `GET /admin/api/products` · `GET /admin/api/products/:id`（返回字段含 `has_fulfillment_secret` 布尔标记，不暴露密文）
   - `POST /admin/api/products`：`{ id, name, kind, key_prefix?, allowed_origins?, from_name?, support_email?, max_activations?, activation_redirect_template?, send_buyer_email?, fulfillment_webhook_url?, fulfillment_redirect_url? }`（`kind` 支持 `'license' | 'digital' | 'donation'`）
   - `PATCH /admin/api/products/:id` · `DELETE /admin/api/products/:id`（软停用；`fulfillment_webhook_url` 须为通过 SSRF 校验的 HTTPS URL）
-  - `POST /admin/api/products/:id/fulfillment-secret`：生成或轮换项目独立履约密钥（需已配置 `FULFILLMENT_MASTER_KEY`），返回 `200 { ok: true, productId, secret }`（明文仅返回一次）
+  - `POST /admin/api/products/:id/fulfillment-secret`：生成或轮换项目独立履约签名密钥（需已配置 `FULFILLMENT_MASTER_KEY`），返回 `200 { ok: true, productId, secret }`（明文仅返回一次，仅用于 Push Webhook HMAC 签名）
+  - `POST /admin/api/products/:id/api-key`：生成或轮换项目独立 API key（需已配置 `FULFILLMENT_MASTER_KEY`），返回 `200 { ok: true, productId, apiKey, prefix }`（明文仅返回一次，用于 Pull 查单 / API-only 结账 / status 的 Bearer 鉴权）
 - **套餐与 Stripe Price 同步**：
   - `GET / POST /admin/api/products/:productId/plans`
     - 直接传定价：`{ code, name, mode, amount, currency, billing_interval?, billing_interval_count?, entitlements?, max_activations?, sort_order? }`
@@ -232,5 +233,5 @@
 
 ### 3. D1 核心表（9 张）
 
-见 `migrations/0001_v2_initial.sql`、`0002_plan_pricing.sql` 与 `0003_orders_and_fulfillment.sql`：
+见 `migrations/0001_v2_initial.sql` 至 `0008_admin_audit_and_revocation.sql`（含 0004 订单邮件时间、0005 结账可见性、0006 Checkout 品牌、0007 独立 API key、0008 管理员审计/吊销）：
 `products`、`plans`、`orders`、`fulfillment_deliveries`、`licenses`、`license_activations`、`donations`、`webhook_events`、`rate_limits`。

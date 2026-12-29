@@ -45,11 +45,9 @@ export type Bindings = {
   RESEND_API_KEY: string
   RESEND_FROM_EMAIL: string
   RESEND_FROM_NAME?: string
-  RESEND_FROM?: string
   ADMIN_SECRET: string
   SUPPORT_EMAIL: string
   FULFILLMENT_MASTER_KEY?: string
-  ALLOW_FULFILLMENT_SECRET_API_AUTH?: string
 }
 
 export interface Product {
@@ -304,7 +302,7 @@ export type NewFulfillmentDelivery = {
   status?: FulfillmentDeliveryStatus
 }
 
-export interface FulfillmentOrderItem {
+interface FulfillmentOrderItem {
   externalItemId: string | null
   externalItemName: string | null
   planCode: string

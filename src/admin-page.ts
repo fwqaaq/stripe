@@ -42,8 +42,6 @@ export function adminPage(authenticated: boolean): string {
       --accent: #0071E3;
       --accent-hover: #0077ED;
       --accent-tint: rgba(0, 113, 227, 0.10);
-      --indigo: #5856D6;
-      --indigo-tint: rgba(88, 86, 214, 0.11);
       --green: #1B873F;
       --green-tint: rgba(27, 135, 63, 0.12);
       --red: #D70015;
@@ -86,8 +84,6 @@ export function adminPage(authenticated: boolean): string {
         --accent: #0A84FF;
         --accent-hover: #3197FF;
         --accent-tint: rgba(10, 132, 255, 0.18);
-        --indigo: #7D7AFF;
-        --indigo-tint: rgba(125, 122, 255, 0.18);
         --green: #30D158;
         --green-tint: rgba(48, 209, 88, 0.18);
         --red: #FF453A;
@@ -131,8 +127,6 @@ export function adminPage(authenticated: boolean): string {
       --accent: #0A84FF;
       --accent-hover: #3197FF;
       --accent-tint: rgba(10, 132, 255, 0.18);
-      --indigo: #7D7AFF;
-      --indigo-tint: rgba(125, 122, 255, 0.18);
       --green: #30D158;
       --green-tint: rgba(48, 209, 88, 0.18);
       --red: #FF453A;
@@ -462,8 +456,6 @@ export function adminPage(authenticated: boolean): string {
       color: #FFFFFF;
       border: 0.5px solid rgba(255, 255, 255, 0.26);
     }
-
-    /* Blur-morph Copy Button */
     .copy-btn { overflow: hidden; }
     .copy-state {
       display: inline-flex;
@@ -1886,11 +1878,6 @@ export function adminPage(authenticated: boolean): string {
       22% { transform: translateX(-7px); }
       52% { transform: translateX(6px); }
       78% { transform: translateX(-3px); }
-    }
-    .morph-pulse { animation: fieldMorph 220ms var(--ease-apple); }
-    @keyframes fieldMorph {
-      0% { opacity: 0.52; filter: blur(2px); transform: scale(0.988); }
-      100% { opacity: 1; filter: blur(0); transform: scale(1); }
     }
   </style>
 </head>

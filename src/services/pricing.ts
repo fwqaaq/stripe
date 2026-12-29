@@ -33,7 +33,7 @@ const CURRENCY_SYMBOLS: Record<string, string> = {
   krw: '₩',
 }
 
-export function isZeroDecimalCurrency(currency: string): boolean {
+function isZeroDecimalCurrency(currency: string): boolean {
   return ZERO_DECIMAL_CURRENCIES.has(currency.toLowerCase())
 }
 
@@ -104,7 +104,7 @@ export function formatMoney(unitAmount: number, currency: string): string {
   return `${symbol}${formattedWhole}.${String(cents).padStart(2, '0')}`
 }
 
-export function formatIntervalSuffix(
+function formatIntervalSuffix(
   mode: CheckoutMode,
   interval: BillingInterval | null,
   intervalCount = 1,
@@ -152,7 +152,7 @@ export function formatPlanPrice(
   return { amountText, intervalText, fullText }
 }
 
-export interface PlanBillingCycle {
+interface PlanBillingCycle {
   interval: BillingInterval
   count: number
   source: 'plan' | 'code'

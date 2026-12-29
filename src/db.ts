@@ -40,17 +40,10 @@ export async function listProducts(db: D1Database): Promise<Product[]> {
   return results
 }
 
-export async function listProductsWithFulfillmentSecret(db: D1Database): Promise<Product[]> {
-  const { results } = await db
-    .prepare('SELECT * FROM products WHERE fulfillment_secret_enc IS NOT NULL ORDER BY created_at DESC')
-    .all<Product>()
-  return results
-}
-
 export async function listProductsWithApiAuthSecrets(db: D1Database): Promise<Product[]> {
   const { results } = await db
     .prepare(
-      'SELECT * FROM products WHERE api_key_enc IS NOT NULL OR fulfillment_secret_enc IS NOT NULL ORDER BY created_at DESC',
+      'SELECT * FROM products WHERE api_key_enc IS NOT NULL ORDER BY created_at DESC',
     )
     .all<Product>()
   return results
@@ -332,19 +325,6 @@ export async function updateLicenseStatusByKey(
     ? db.prepare(sql).bind(status, key, productId)
     : db.prepare(sql).bind(status, key)
   ).run()
-  return result.meta.changes
-}
-
-export async function updateLicenseStatusByPaymentIntent(
-  db: D1Database,
-  paymentIntentId: string,
-  status: LicenseStatus,
-): Promise<number> {
-  const sql =
-    status === 'refunded'
-      ? "UPDATE licenses SET status = CASE WHEN status = 'revoked' THEN 'revoked' ELSE ? END, updated_at = datetime('now') WHERE stripe_payment_intent_id = ?"
-      : "UPDATE licenses SET status = ?, updated_at = datetime('now') WHERE stripe_payment_intent_id = ?"
-  const result = await db.prepare(sql).bind(status, paymentIntentId).run()
   return result.meta.changes
 }
 
@@ -710,19 +690,6 @@ export async function getOrderBySubId(db: D1Database, stripeSubId: string): Prom
     .first<Order>()
 }
 
-export async function getLatestSubscriptionOrderByEmail(
-  db: D1Database,
-  productId: string,
-  email: string,
-): Promise<Order | null> {
-  return db
-    .prepare(
-      "SELECT * FROM orders WHERE product_id = ? AND email = ? AND mode = 'subscription' AND stripe_customer_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(productId, email.trim().toLowerCase())
-    .first<Order>()
-}
-
 export async function insertOrderIdempotent(
   db: D1Database,
   order: NewOrder,
@@ -940,29 +907,6 @@ export async function markOrderEmailSent(
     .prepare(`UPDATE orders SET email_sent_at = ?, updated_at = datetime('now') WHERE id = ?`)
     .bind(sentAt, orderId)
     .run()
-  return result.meta.changes
-}
-
-export async function updateOrderStatusByPaymentIntent(
-  db: D1Database,
-  paymentIntentId: string,
-  patch: { status: OrderStatus; amountRefunded?: number; allowDisputeUnlock?: boolean },
-): Promise<number> {
-  const fields: string[] = [
-    !patch.allowDisputeUnlock && patch.status !== 'disputed'
-      ? "status = CASE WHEN status = 'disputed' THEN 'disputed' ELSE ? END"
-      : 'status = ?',
-  ]
-  const values: unknown[] = [patch.status]
-
-  if (patch.amountRefunded !== undefined) {
-    fields.push('amount_refunded = ?')
-    values.push(patch.amountRefunded)
-  }
-
-  fields.push("updated_at = datetime('now')")
-  const sql = `UPDATE orders SET ${fields.join(', ')} WHERE stripe_payment_intent_id = ?`
-  const result = await db.prepare(sql).bind(...values, paymentIntentId).run()
   return result.meta.changes
 }
 
@@ -1188,7 +1132,7 @@ export async function revokeAdminToken(
     .run()
 }
 
-export interface AdminAuditLogRow {
+interface AdminAuditLogRow {
   id: string
   action: string
   target_type: string

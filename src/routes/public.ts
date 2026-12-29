@@ -33,22 +33,43 @@ import {
   getClientIp,
   renderActivationUrl,
   renderFulfillmentRedirectUrl,
+  safeWaitUntil,
   signStatusToken,
 } from '../services/security.ts'
 import { fulfillCheckoutSession, mkStripe } from '../services/stripe.ts'
-import type { AppEnv } from '../types.ts'
+import type { AppEnv, CheckoutMode, Order, Product } from '../types.ts'
 import type { RouteDeps } from './v1.ts'
 
-function safeWaitUntil(c: Context<AppEnv>): ((promise: Promise<unknown>) => void) | undefined {
-  try {
-    const ctx = c.executionCtx
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      return (p) => ctx.waitUntil(p)
-    }
-  } catch {
-    // Non-Worker test context
+type SuccessPageArgs = { product: Product; planName: string; baseUrl: string; backUrl: string } & (
+  | { kind: 'donation'; email: string }
+  | { kind: 'digital'; order: Order }
+  | { kind: 'license'; key: string; email: string; mode: CheckoutMode }
+)
+
+function successHtml(args: SuccessPageArgs): string {
+  const { product, planName, baseUrl, backUrl } = args
+  const portalUrl = (mode: CheckoutMode) =>
+    mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null
+  if (args.kind === 'donation') return donationSuccessPage(product.name, args.email, planName, backUrl)
+  if (args.kind === 'digital') {
+    return digitalSuccessPage({
+      order: args.order,
+      productName: product.name,
+      planName,
+      redirectUrl: renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, args.order),
+      portalUrl: portalUrl(args.order.mode),
+      backUrl,
+    })
   }
-  return undefined
+  return successPage({
+    key: args.key,
+    email: args.email,
+    productName: product.name,
+    planName,
+    activationUrl: renderActivationUrl(product.activation_redirect_template, args.key),
+    portalUrl: portalUrl(args.mode),
+    backUrl,
+  })
 }
 
 export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
@@ -97,24 +118,14 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
             return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
           }
           const plan = await getPlanByCode(c.env.DB, product.id, existing.plan_code)
-          return c.html(donationSuccessPage(product.name, existing.email, plan?.name ?? existing.plan_code, backUrl))
+          return c.html(successHtml({ kind: 'donation', product, email: existing.email, planName: plan?.name ?? existing.plan_code, baseUrl, backUrl }))
         }
       } else if (kind === 'digital') {
         if (existingOrder) {
           const plan = existingOrder.plan_id
             ? await getPlanById(c.env.DB, existingOrder.plan_id)
             : await getPlanByCode(c.env.DB, product.id, existingOrder.plan_code)
-          return c.html(
-            digitalSuccessPage({
-              order: existingOrder,
-              productName: product.name,
-              planName: plan?.name ?? existingOrder.plan_code,
-              redirectUrl: renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, existingOrder),
-              portalUrl:
-                existingOrder.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null,
-              backUrl,
-            }),
-          )
+          return c.html(successHtml({ kind: 'digital', product, order: existingOrder, planName: plan?.name ?? existingOrder.plan_code, baseUrl, backUrl }))
         }
       } else {
         const existing = await getLicenseBySession(c.env.DB, sessionId)
@@ -123,17 +134,7 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
             return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
           }
           const plan = await getPlanByCode(c.env.DB, product.id, existing.plan_code)
-          return c.html(
-            successPage({
-              key: existing.key,
-              email: existing.email,
-              productName: product.name,
-              planName: plan?.name ?? existing.plan_code,
-              activationUrl: renderActivationUrl(product.activation_redirect_template, existing.key),
-              portalUrl: existing.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null,
-              backUrl,
-            }),
-          )
+          return c.html(successHtml({ kind: 'license', product, key: existing.key, email: existing.email, mode: existing.mode, planName: plan?.name ?? existing.plan_code, baseUrl, backUrl }))
         }
       }
 
@@ -156,38 +157,14 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
             nowSec: Math.floor(nowFn().getTime() / 1000),
           })
           if (result.status === 'ready') {
+            const common = { product: result.product, planName: result.planName, baseUrl, backUrl }
             if (result.kind === 'donation') {
-              return c.html(donationSuccessPage(result.product.name, result.donation.email, result.planName, backUrl))
+              return c.html(successHtml({ ...common, kind: 'donation', email: result.donation.email }))
             }
             if (result.kind === 'digital') {
-              return c.html(
-                digitalSuccessPage({
-                  order: result.order,
-                  productName: result.product.name,
-                  planName: result.planName,
-                  redirectUrl: renderFulfillmentRedirectUrl(result.product.fulfillment_redirect_url, result.order),
-                  portalUrl:
-                    result.order.mode === 'subscription'
-                      ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
-                      : null,
-                  backUrl,
-                }),
-              )
+              return c.html(successHtml({ ...common, kind: 'digital', order: result.order }))
             }
-            return c.html(
-              successPage({
-                key: result.license.key,
-                email: result.license.email,
-                productName: result.product.name,
-                planName: result.planName,
-                activationUrl: renderActivationUrl(result.product.activation_redirect_template, result.license.key),
-                portalUrl:
-                  result.license.mode === 'subscription'
-                    ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
-                    : null,
-                backUrl,
-              }),
-            )
+            return c.html(successHtml({ ...common, kind: 'license', key: result.license.key, email: result.license.email, mode: result.license.mode }))
           }
         }
       } catch (err) {

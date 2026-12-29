@@ -17,7 +17,7 @@ import {
   insertOrderIdempotent,
   listFulfillmentDeliveries,
   listOrders,
-  updateOrderStatusByPaymentIntent,
+  updateOrderStatus,
   updateOrderStatusBySubId,
   updateProduct,
 } from '../src/db.ts'
@@ -101,7 +101,6 @@ function createHarness(options?: {
   fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
   allowLocalhostWebhook?: boolean
   masterKey?: string
-  allowFulfillmentSecretApiAuth?: string
 }) {
   const db = createMockD1()
   const sentEmails: Array<{ from: string; to: string; subject: string; html: string }> = []
@@ -217,7 +216,6 @@ function createHarness(options?: {
     ADMIN_SECRET: 'super-admin-secret',
     SUPPORT_EMAIL: 'support@fwqaaq.com',
     FULFILLMENT_MASTER_KEY: options?.masterKey,
-    ALLOW_FULFILLMENT_SECRET_API_AUTH: options?.allowFulfillmentSecretApiAuth,
   }
 
   const app = createApp({
@@ -1219,7 +1217,7 @@ describe('Phase H1: Data Foundation & Fulfillment Kernel', () => {
     assert.equal((await getOrderByPaymentIntent(db, 'pi_digital_1'))?.id, first.order.id)
     assert.equal((await getOrderBySubId(db, 'sub_digital_1'))?.id, first.order.id)
 
-    await updateOrderStatusByPaymentIntent(db, 'pi_digital_1', {
+    await updateOrderStatus(db, first.order.id, {
       status: 'partially_refunded',
       amountRefunded: 500,
     })
@@ -1380,7 +1378,7 @@ describe('Phase H1: Data Foundation & Fulfillment Kernel', () => {
       false,
     )
 
-    // Constant-time Bearer secret verification
+    // Constant-time Bearer api_key verification
     assert.equal(verifyBearerSecret(`Bearer ${plaintext}`, plaintext), true)
     assert.equal(verifyBearerSecret(`bearer ${plaintext}`, plaintext), true)
     assert.equal(verifyBearerSecret('Bearer wrong', plaintext), false)
@@ -1721,6 +1719,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
     const secJson = (await (
       await h.req('/admin/api/products/shopanything/fulfillment-secret', { method: 'POST', headers: adminHeaders })
     ).json()) as { secret: string }
+    const apiKeyJson = (await (
+      await h.req('/admin/api/products/shopanything/api-key', { method: 'POST', headers: adminHeaders })
+    ).json()) as { apiKey: string }
     await h.req('/admin/api/products/shopanything/plans', {
       method: 'POST',
       headers: adminHeaders,
@@ -1850,11 +1851,11 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
     assert.equal(((await whDup.json()) as { duplicate?: boolean }).duplicate, true)
     assert.equal(deliveredRequests.length, 2)
 
-    // 4. Status endpoint requires Bearer secret (or st token) and returns digital payload without license key
+    // 4. Status endpoint requires Bearer api_key (or st token) and returns digital payload without license key
     const unauthStatusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status')
     assert.equal(unauthStatusRes.status, 401)
     const statusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status', {
-      headers: { Authorization: `Bearer ${secJson.secret}` },
+      headers: { Authorization: `Bearer ${apiKeyJson.apiKey}` },
     })
     assert.equal(statusRes.status, 200)
     const statusJson = (await statusRes.json()) as Record<string, unknown>
@@ -2205,7 +2206,7 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       },
     })
 
-    // Create two digital products with separate secrets
+    // Create two digital products with separate api keys
     for (const pid of ['prod-a', 'prod-b']) {
       await h.req('/admin/api/products', {
         method: 'POST',
@@ -2233,16 +2234,20 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       })
     }
 
-    const secA = (
+    // Fulfillment secrets sign the Push webhook; api keys authenticate Pull
+    for (const pid of ['prod-a', 'prod-b']) {
+      await h.req(`/admin/api/products/${pid}/fulfillment-secret`, { method: 'POST', headers: adminHeaders })
+    }
+    const keyA = (
       (await (
-        await h.req('/admin/api/products/prod-a/fulfillment-secret', { method: 'POST', headers: adminHeaders })
-      ).json()) as { secret: string }
-    ).secret
-    const secB = (
+        await h.req('/admin/api/products/prod-a/api-key', { method: 'POST', headers: adminHeaders })
+      ).json()) as { apiKey: string }
+    ).apiKey
+    const keyB = (
       (await (
-        await h.req('/admin/api/products/prod-b/fulfillment-secret', { method: 'POST', headers: adminHeaders })
-      ).json()) as { secret: string }
-    ).secret
+        await h.req('/admin/api/products/prod-b/api-key', { method: 'POST', headers: adminHeaders })
+      ).json()) as { apiKey: string }
+    ).apiKey
 
     h.checkoutSessions.set('cs_pull_a', {
       id: 'cs_pull_a',
@@ -2272,15 +2277,15 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       401,
     )
 
-    // Cross-product isolation: prod-b secret cannot pull prod-a session -> 404
+    // Cross-product isolation: prod-b api key cannot pull prod-a session -> 404
     const crossPull = await h.req('/v1/orders/by-session/cs_pull_a', {
-      headers: { Authorization: `Bearer ${secB}` },
+      headers: { Authorization: `Bearer ${keyB}` },
     })
     assert.equal(crossPull.status, 404)
 
-    // Valid prod-a secret pulls cs_pull_a when not yet in DB -> syncs from Stripe, fulfills, and returns order
+    // Valid prod-a api key pulls cs_pull_a when not yet in DB -> syncs from Stripe, fulfills, and returns order
     const okPull = await h.req('/v1/orders/by-session/cs_pull_a', {
-      headers: { Authorization: `Bearer ${secA}` },
+      headers: { Authorization: `Bearer ${keyA}` },
     })
     assert.equal(okPull.status, 200)
     const pullJson = (await okPull.json()) as {
@@ -2301,14 +2306,14 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
 
     // Second Pull hits DB directly without re-pushing webhook
     const okPull2 = await h.req('/v1/orders/by-session/cs_pull_a', {
-      headers: { Authorization: `Bearer ${secA}` },
+      headers: { Authorization: `Bearer ${keyA}` },
     })
     assert.equal(okPull2.status, 200)
     assert.equal(webhookHits.length, 1)
 
     // Cross-product check after DB insertion still returns 404
     const crossPullAfter = await h.req('/v1/orders/by-session/cs_pull_a', {
-      headers: { Authorization: `Bearer ${secB}` },
+      headers: { Authorization: `Bearer ${keyB}` },
     })
     assert.equal(crossPullAfter.status, 404)
   })
@@ -2575,7 +2580,7 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     const h = createHarness({ masterKey: h3MasterKey })
     const adminHeaders = { 'X-Admin-Secret': 'super-admin-secret', 'Content-Type': 'application/json' }
 
-    // 1. Guard: cannot create or switch product to public_checkout=0 without fulfillment_secret
+    // 1. Guard: cannot create or switch product to public_checkout=0 without api_key
     const guardCreate = await h.req('/admin/api/products', {
       method: 'POST',
       headers: adminHeaders,
@@ -2588,9 +2593,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     })
     assert.equal(guardCreate.status, 400)
     const guardCreateJson = (await guardCreate.json()) as { code: string }
-    assert.equal(guardCreateJson.code, 'FULFILLMENT_SECRET_REQUIRED')
+    assert.equal(guardCreateJson.code, 'API_KEY_REQUIRED')
 
-    // Create singbox-wallet (public_checkout=1 initially), then generate secret, then switch to public_checkout=0
+    // Create singbox-wallet (public_checkout=1 initially), then generate secrets, then switch to public_checkout=0
     const createWallet = await h.req('/admin/api/products', {
       method: 'POST',
       headers: adminHeaders,
@@ -2610,7 +2615,7 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       body: JSON.stringify({ public_checkout: 0 }),
     })
     assert.equal(guardPatch.status, 400)
-    assert.equal(((await guardPatch.json()) as { code: string }).code, 'FULFILLMENT_SECRET_REQUIRED')
+    assert.equal(((await guardPatch.json()) as { code: string }).code, 'API_KEY_REQUIRED')
 
     const secRes = await h.req('/admin/api/products/singbox-wallet/fulfillment-secret', {
       method: 'POST',
@@ -2619,6 +2624,12 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     assert.equal(secRes.status, 200)
     const { secret: walletSecret } = (await secRes.json()) as { secret: string }
     assert.ok(walletSecret.startsWith('whsec_v2_'))
+    const walletKeyRes = await h.req('/admin/api/products/singbox-wallet/api-key', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(walletKeyRes.status, 200)
+    const { apiKey: walletApiKey } = (await walletKeyRes.json()) as { apiKey: string }
 
     const hideWallet = await h.req('/admin/api/products/singbox-wallet', {
       method: 'PATCH',
@@ -2676,11 +2687,11 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       })).status,
       201,
     )
-    const otherSecRes = await h.req('/admin/api/products/dig-other/fulfillment-secret', {
+    const otherSecRes = await h.req('/admin/api/products/dig-other/api-key', {
       method: 'POST',
       headers: adminHeaders,
     })
-    const { secret: otherSecret } = (await otherSecRes.json()) as { secret: string }
+    const { apiKey: otherSecret } = (await otherSecRes.json()) as { apiKey: string }
 
     // Partial visibility product: public_checkout=1, one public plan, one internal-tier (is_public=0)
     assert.equal(
@@ -2691,11 +2702,11 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       })).status,
       201,
     )
-    const mixedSecRes = await h.req('/admin/api/products/mixed-prod/fulfillment-secret', {
+    const mixedSecRes = await h.req('/admin/api/products/mixed-prod/api-key', {
       method: 'POST',
       headers: adminHeaders,
     })
-    const { secret: mixedSecret } = (await mixedSecRes.json()) as { secret: string }
+    const { apiKey: mixedSecret } = (await mixedSecRes.json()) as { apiKey: string }
     assert.equal(
       (await h.req('/admin/api/products/mixed-prod/plans', {
         method: 'POST',
@@ -2766,7 +2777,7 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     // Valid Bearer on singbox-wallet: fixed tier & high-quantity unit plan (quantity 500 and 9999)
     const okFixed = await h.req('/v1/checkout-sessions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletApiKey}` },
       body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-500', quantity: 1 }),
     })
     assert.equal(okFixed.status, 201)
@@ -2777,21 +2788,21 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
 
     const okUnit500 = await h.req('/v1/checkout-sessions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletApiKey}` },
       body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 500 }),
     })
     assert.equal(okUnit500.status, 201)
 
     const okUnit9999 = await h.req('/v1/checkout-sessions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletApiKey}` },
       body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 9999 }),
     })
     assert.equal(okUnit9999.status, 201)
 
     const badQty10000 = await h.req('/v1/checkout-sessions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletSecret}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${walletApiKey}` },
       body: JSON.stringify({ productId: 'singbox-wallet', planCode: 'topup-unit-10', quantity: 10000 }),
     })
     assert.equal(badQty10000.status, 400)
@@ -2881,7 +2892,7 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     assert.equal(walletWh.status, 200)
 
     const pullWalletRes = await h.req(`/v1/orders/by-session/${okUnitJson.sessionId}`, {
-      headers: { Authorization: `Bearer ${walletSecret}` },
+      headers: { Authorization: `Bearer ${walletApiKey}` },
     })
     assert.equal(pullWalletRes.status, 200)
     assert.equal(((await pullWalletRes.json()) as { order: { quantity: number } }).order.quantity, 500)
@@ -2905,7 +2916,7 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       },
     })
     const pullShopRes = await h.req(`/v1/orders/by-session/${shopBody.sessionId}`, {
-      headers: { Authorization: `Bearer ${walletSecret}` },
+      headers: { Authorization: `Bearer ${walletApiKey}` },
     })
     assert.equal(pullShopRes.status, 404)
 
@@ -2946,7 +2957,7 @@ describe('Phase 1 Security Fixes', () => {
           public_checkout: 1,
         }),
       })
-      await h.req(`/admin/api/products/${id}/fulfillment-secret`, { method: 'POST', headers: adminHeaders })
+      await h.req(`/admin/api/products/${id}/api-key`, { method: 'POST', headers: adminHeaders })
       if (pub === 0) {
         await h.req(`/admin/api/products/${id}`, {
           method: 'PATCH',
@@ -2968,16 +2979,16 @@ describe('Phase 1 Security Fixes', () => {
       })
     }
 
-    const secPub = (
+    const keyPub = (
       (await (
-        await h.req('/admin/api/products/prod-pub/fulfillment-secret', { method: 'POST', headers: adminHeaders })
-      ).json()) as { secret: string }
-    ).secret
-    const secApi = (
+        await h.req('/admin/api/products/prod-pub/api-key', { method: 'POST', headers: adminHeaders })
+      ).json()) as { apiKey: string }
+    ).apiKey
+    const keyApi = (
       (await (
-        await h.req('/admin/api/products/prod-api/fulfillment-secret', { method: 'POST', headers: adminHeaders })
-      ).json()) as { secret: string }
-    ).secret
+        await h.req('/admin/api/products/prod-api/api-key', { method: 'POST', headers: adminHeaders })
+      ).json()) as { apiKey: string }
+    ).apiKey
 
     // Unpaid session initially -> /p/prod-pub/success renders pendingPage with ?st=<exp>.<sig>
     h.checkoutSessions.set('cs_p01_pub', {
@@ -3009,7 +3020,7 @@ describe('Phase 1 Security Fixes', () => {
     assert.equal(
       (
         await h.req('/v1/checkout-sessions/cs_p01_pub/status', {
-          headers: { Authorization: `Bearer ${secApi}` },
+          headers: { Authorization: `Bearer ${keyApi}` },
         })
       ).status,
       401,
@@ -3081,7 +3092,7 @@ describe('Phase 1 Security Fixes', () => {
     assert.equal(
       (
         await h.req('/v1/checkout-sessions/cs_p01_pub/status', {
-          headers: { Authorization: `Bearer ${secPub}` },
+          headers: { Authorization: `Bearer ${keyPub}` },
         })
       ).status,
       200,
@@ -3089,7 +3100,7 @@ describe('Phase 1 Security Fixes', () => {
     assert.equal(
       (
         await h.req('/v1/checkout-sessions/cs_p01_api/status', {
-          headers: { Authorization: `Bearer ${secApi}` },
+          headers: { Authorization: `Bearer ${keyApi}` },
         })
       ).status,
       200,
@@ -3685,8 +3696,8 @@ describe('Phase 2 Security Hardening', () => {
     assert.equal(afterWindow.filter((r) => !r.allowed).length, 2)
   })
 
-  it('splits independent api_key with migration & transition switch', async () => {
-    // 1. Transition switch ON (default): both api_key and fulfillment_secret work for API auth
+  it('splits independent api_key from fulfillment secret (api_key-only API auth)', async () => {
+    // 1. api_key works for API auth; fulfillment_secret is webhook-signing only
     const h = createHarness({ masterKey: p2MasterKey })
     await h.req('/admin/api/products', {
       method: 'POST',
@@ -3743,7 +3754,7 @@ describe('Phase 2 Security Hardening', () => {
     })
     const { secret: fulSecret } = (await fulSecRes.json()) as { secret: string }
 
-    // Both apiKey and fulSecret work while transition switch is ON
+    // apiKey works for API auth
     const csApiRes = await h.req('/v1/checkout-sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -3781,14 +3792,11 @@ describe('Phase 2 Security Hardening', () => {
           headers: { Authorization: `Bearer ${fulSecret}` },
         })
       ).status,
-      200,
+      401,
     )
 
-    // 2. Transition switch OFF: fulfillment_secret is REJECTED (401) for API calls, only api_key works
-    const hStrict = createHarness({
-      masterKey: p2MasterKey,
-      allowFulfillmentSecretApiAuth: '0',
-    })
+    // 2. fulfillment_secret is REJECTED (401) for API calls, only api_key works
+    const hStrict = createHarness({ masterKey: p2MasterKey })
     await hStrict.req('/admin/api/products', {
       method: 'POST',
       headers: adminHeaders,
@@ -3807,7 +3815,7 @@ describe('Phase 2 Security Hardening', () => {
         })
       ).json()) as { secret: string }
     ).secret
-    // Cannot switch to api_only with only fulfillment_secret when transition switch is OFF
+    // Cannot switch to api_only with only fulfillment_secret
     assert.equal(
       (
         await hStrict.req('/admin/api/products/strict-prod', {

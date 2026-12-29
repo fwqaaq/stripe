@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import type { Context } from 'hono'
 import { getActiveProduct } from './db.ts'
 import { createAdminRoutes } from './routes/admin.ts'
 import { createPublicPageRoutes } from './routes/public.ts'
@@ -6,6 +7,14 @@ import { createV1Routes, type RouteDeps } from './routes/v1.ts'
 import { createWebhookRoutes } from './routes/webhook.ts'
 import { isOriginAllowed, parseAllowedOrigins } from './services/security.ts'
 import type { AppEnv } from './types.ts'
+
+function setCorsHeaders(c: Context<AppEnv>, origin: string, preflight = false): void {
+  c.header('Access-Control-Allow-Origin', origin)
+  c.header('Vary', 'Origin')
+  c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  c.header('Access-Control-Allow-Headers', 'Content-Type, X-Product-Id')
+  if (preflight) c.header('Access-Control-Max-Age', '86400')
+}
 
 function isCrossOriginDisabledEndpoint(path: string): boolean {
   return /^\/v1\/checkout-sessions\/[^/]+\/status$/.test(path) || path.startsWith('/v1/orders/')
@@ -75,13 +84,7 @@ export function createApp(deps?: RouteDeps): Hono<AppEnv> {
         const allowWildcard = !isSensitiveCorsEndpoint(c.req.path, c.req.raw)
         allowPreflight = isOriginAllowed(origin, allowed, { allowWildcard })
       }
-      if (allowPreflight) {
-        c.header('Access-Control-Allow-Origin', origin)
-        c.header('Vary', 'Origin')
-        c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        c.header('Access-Control-Allow-Headers', 'Content-Type, X-Product-Id')
-        c.header('Access-Control-Max-Age', '86400')
-      }
+      if (allowPreflight) setCorsHeaders(c, origin, true)
       return c.body(null, 204)
     }
 
@@ -96,12 +99,7 @@ export function createApp(deps?: RouteDeps): Hono<AppEnv> {
       const product = await getActiveProduct(c.env.DB, productId)
       const allowed = parseAllowedOrigins(product?.allowed_origins)
       const allowWildcard = !isSensitiveCorsEndpoint(c.req.path, c.req.raw)
-      if (isOriginAllowed(origin, allowed, { allowWildcard })) {
-        c.header('Access-Control-Allow-Origin', origin)
-        c.header('Vary', 'Origin')
-        c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        c.header('Access-Control-Allow-Headers', 'Content-Type, X-Product-Id')
-      }
+      if (isOriginAllowed(origin, allowed, { allowWildcard })) setCorsHeaders(c, origin)
     }
 
     return next()

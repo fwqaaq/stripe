@@ -103,12 +103,17 @@ SUPPORT_EMAIL = "support@example.com"
 
 **（3）执行数据库迁移**
 
-按顺序对远程 D1 执行初始建表、价格字段与统一订单/履约迁移：
+按顺序对远程 D1 执行全部迁移（0001–0008）：
 
 ```bash
 npx wrangler d1 execute stripe-v2 --remote --file=migrations/0001_v2_initial.sql
 npx wrangler d1 execute stripe-v2 --remote --file=migrations/0002_plan_pricing.sql
 npx wrangler d1 execute stripe-v2 --remote --file=migrations/0003_orders_and_fulfillment.sql
+npx wrangler d1 execute stripe-v2 --remote --file=migrations/0004_order_email_sent_at.sql
+npx wrangler d1 execute stripe-v2 --remote --file=migrations/0005_checkout_visibility.sql
+npx wrangler d1 execute stripe-v2 --remote --file=migrations/0006_checkout_branding.sql
+npx wrangler d1 execute stripe-v2 --remote --file=migrations/0007_product_api_key.sql
+npx wrangler d1 execute stripe-v2 --remote --file=migrations/0008_admin_audit_and_revocation.sql
 ```
 
 > 迁移 `0003_orders_and_fulfillment.sql` 会重建 `products`（扩展 `kind` 至 `'license' | 'digital' | 'donation'` 并新增履约配置字段）及其关联表并保留既有数据，同时新增 `orders` 与 `fulfillment_deliveries` 两张表。
@@ -152,7 +157,7 @@ curl -sS https://billing.example.com/v1/health
 | `STRIPE_WEBHOOK_SECRET` | Worker Secret | 是 | Stripe Webhook 端点签名密钥（`whsec_...`） |
 | `RESEND_API_KEY` | Worker Secret | 是 | Resend 发信 API 密钥（`re_...`） |
 | `ADMIN_SECRET` | Worker Secret | 是 | 管理后台登录及 `/admin/api/*` 认证密钥，建议使用高熵随机字符串 |
-| `FULFILLMENT_MASTER_KEY` | Worker Secret | 条件必填 | 用于以 AES-256-GCM 加密/解密各项目的独立履约密钥；生成履约密钥、推送履约 Webhook 及调用 Pull 查单接口时必需 |
+| `FULFILLMENT_MASTER_KEY` | Worker Secret | 条件必填 | 用于以 AES-256-GCM 加密/解密各项目的履约签名密钥与 API key；生成/轮换两者、推送履约 Webhook 及 API 鉴权（Pull 查单、API-only 结账、status）时必需 |
 
 ## 管理后台使用指南
 
@@ -165,7 +170,8 @@ curl -sS https://billing.example.com/v1/health
    - **履约 Webhook URL**：接收签名推送事件的 `https://` 地址（服务端内置 SSRF 防护，拒绝内网/保留地址）。
    - **成功回跳 URL**：买家在托管成功页可点击跳转的 `http://` / `https://` 模板（支持 `{{session_id}}`、`{{order_id}}`、`{{external_item_id}}` 占位符）。
    - **发送买家邮件**：可切换「启用」或「已停用」（若由下游业务系统统一发信，可关闭平台邮件）。
-   - **履约签名密钥**：保存项目后点击「生成履约密钥」或「轮换履约密钥」（调用 `POST /admin/api/products/:id/fulfillment-secret`），**明文仅展示一次**，须立即复制到下游业务系统（如 ShopAnything）。
+   - **履约签名密钥**：保存项目后点击「生成履约密钥」或「轮换履约密钥」（调用 `POST /admin/api/products/:id/fulfillment-secret`），**明文仅展示一次**，须立即复制到下游业务系统（如 ShopAnything）；仅用于 Push Webhook 的 HMAC 签名，不能作 API 鉴权。
+   - **API key**：点击「生成 API key」或「轮换 API key」（调用 `POST /admin/api/products/:id/api-key`），明文仅展示一次；用于 Pull 查单、API-only 结账与 status 的 `Authorization: Bearer <api_key>` 鉴权，启用 API-only（`public_checkout=0`）前必须先生成。
 3. 展开「高级配置」可按需设置 `allowed_origins`、发件人名称与支持邮箱。
 4. 保存项目后进入「套餐与定价」页。页面提供 5 档标准开关矩阵：**按月订阅**、**按季订阅**、**按年订阅**、**按周订阅**和**一次买断**。
 5. 打开需要售卖档位右侧的开关并填入货币、金额、展示名称和权限标签；不需要的档位保持关闭即可，右侧实时预览区仅展示已开启档位。
@@ -197,7 +203,7 @@ curl -sS https://billing.example.com/v1/health
 | `GET /v1/checkout/:productId/:planCode` | 直接跳转至指定套餐的 Stripe Checkout 页面（`303` 重定向） |
 | `POST /v1/checkout-sessions` | 编程式创建结账会话，返回 `{ sessionId, url, planCode }`；支持 `externalItemId`、`externalItemName`、`quantity`、`allowPromotionCodes`、`metadata` 以及在 `allowed_origins` 白名单内自定义 `successUrl` 和 `cancelUrl` |
 | `GET /v1/checkout-sessions/:sessionId/status` | 查询结账履约状态；若尚未由 Webhook 落库则主动反查 Stripe 并幂等履约（`digital` 返回订单摘要，`license` 返回密钥与激活链接） |
-| `GET /v1/orders/by-session/:sessionId` | 外部履约 Pull 查单接口，需 `Authorization: Bearer <fulfillment_secret>`；按项目隔离，支持从 Stripe 反查兜底落库并返回完整订单结构 |
+| `GET /v1/orders/by-session/:sessionId` | 外部履约 Pull 查单接口，需 `Authorization: Bearer <api_key>`（项目 API key，非履约签名密钥）；按项目隔离，支持从 Stripe 反查兜底落库并返回完整订单结构 |
 | `POST /v1/licenses/verify` | 校验授权有效性、可选 `requiredEntitlement` 权限与可选 `instanceId` 激活状态 |
 | `POST /v1/licenses/activate` | 将设备 `instanceId` 绑定至授权密钥；超出 `max_activations` 时返回 `409`（`ACTIVATION_LIMIT_REACHED`） |
 | `POST /v1/licenses/deactivate` | 解绑指定设备 `instanceId` 并释放激活席位 |
@@ -237,7 +243,8 @@ curl -sS https://billing.example.com/v1/health
 | `POST /admin/login` · `POST /admin/logout` · `GET /admin/session` | 管理后台登录（内置限流）、登出与会话查询 |
 | `GET / POST /admin/api/products` | 列出全部项目及套餐（含 `has_fulfillment_secret`）；创建新项目（支持 `digital` 及履约配置字段） |
 | `GET / PATCH / DELETE /admin/api/products/:id` | 查询、更新（含 `fulfillment_webhook_url`、`fulfillment_redirect_url`、`send_buyer_email`）或软停用项目 |
-| `POST /admin/api/products/:id/fulfillment-secret` | 生成或轮换项目的独立履约密钥（需已配置 `FULFILLMENT_MASTER_KEY`），明文密钥仅返回一次 |
+| `POST /admin/api/products/:id/fulfillment-secret` | 生成或轮换项目的独立履约签名密钥（需已配置 `FULFILLMENT_MASTER_KEY`），明文仅返回一次，仅用于 Push Webhook HMAC 签名 |
+| `POST /admin/api/products/:id/api-key` | 生成或轮换项目的独立 API key（需已配置 `FULFILLMENT_MASTER_KEY`），明文仅返回一次，用于 Pull 查单 / API-only 结账 / status 的 Bearer 鉴权 |
 | `GET / POST /admin/api/products/:productId/plans` | 查询或创建套餐；省略 `stripe_price_id` 并传 `amount` 与 `currency` 时自动调用 Stripe 生成价格 |
 | `PATCH / DELETE /admin/api/plans/:planId` | 更新或停用套餐；修改价格、货币或周期时自动创建新 Stripe Price 并停用旧 Price |
 | `POST /admin/api/plans/:planId/sync-price` | 从 Stripe 重新同步指定套餐的真实金额与计费周期 |
@@ -314,7 +321,7 @@ curl -sS https://billing.example.com/v1/health
 
 当用户通过 `fulfillment_redirect_url` 回跳到业务成功页而异步 Webhook 尚未抵达时，业务后端可主动发起 Pull 查单作为同步兜底：
 
-- **鉴权方式**：请求头携带 `Authorization: Bearer <per_product_fulfillment_secret>`。服务端会自动定位该密钥所属的项目（严格按项目隔离，跨项目查询返回 `404 ORDER_NOT_FOUND`）。
+- **鉴权方式**：请求头携带 `Authorization: Bearer <per_product_api_key>`（在 `/admin` 生成的项目 API key；履约签名密钥仅用于 Push Webhook 验签，不能作 Bearer 鉴权）。服务端会自动定位该 API key 所属的项目（严格按项目隔离，跨项目查询返回 `404 ORDER_NOT_FOUND`）。
 - **行为说明**：若 D1 中尚无该 `sessionId` 的订单，接口会主动向 Stripe 拉取该 Checkout Session，在确认已支付后完成幂等入库并返回订单 JSON（字段与 Webhook 中的 `order` 对象一致）；若尚未支付则返回 `404 ORDER_NOT_FOUND`。
 
 ### 5. 退款、争议与部分退款保留权益语义
@@ -390,7 +397,12 @@ stripe/
 ├── migrations/
 │   ├── 0001_v2_initial.sql             # 核心 7 张表与索引初始 DDL
 │   ├── 0002_plan_pricing.sql           # Stripe Product 关联与套餐价格元数据增量迁移
-│   └── 0003_orders_and_fulfillment.sql # 扩展 digital 产品与履约配置，新增 orders 与 fulfillment_deliveries 表
+│   ├── 0003_orders_and_fulfillment.sql # 扩展 digital 产品与履约配置，新增 orders 与 fulfillment_deliveries 表
+│   ├── 0004_order_email_sent_at.sql # 订单买家邮件发送时间
+│   ├── 0005_checkout_visibility.sql # API-only 结账可见性（public_checkout/is_public）
+│   ├── 0006_checkout_branding.sql # 项目级 Checkout 展示名与账单描述符
+│   ├── 0007_product_api_key.sql # 独立项目 API key（与履约签名密钥拆分）
+│   └── 0008_admin_audit_and_revocation.sql # 管理员 JWT 吊销表与审计日志
 ├── src/
 │   ├── index.ts                        # 应用入口与按产品隔离的 CORS 中间件
 │   ├── types.ts                        # 全量 TypeScript 领域类型与环境变量定义

@@ -14,7 +14,7 @@ export type EmailMessage = {
 
 export type EmailSender = (env: Bindings, message: EmailMessage) => Promise<void>
 
-export interface SendEmailDeps {
+interface SendEmailDeps {
   fetchImpl?: typeof fetch
   sleep?: (ms: number) => Promise<void>
 }
@@ -41,12 +41,7 @@ function resolveFromAddress(env: Bindings, product: Product): string {
     .replace(/[\r\n<>"]/g, ' ')
     .trim()
 
-  let email = env.RESEND_FROM_EMAIL?.trim()
-  if (!email && env.RESEND_FROM) {
-    const match = env.RESEND_FROM.match(/<([^>]+)>/)
-    email = (match?.[1] ?? env.RESEND_FROM).trim()
-  }
-  email = email || 'noreply@example.com'
+  const email = env.RESEND_FROM_EMAIL?.trim() || 'noreply@example.com'
   return `${displayName} <${email}>`
 }
 
