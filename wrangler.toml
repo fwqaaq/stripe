@@ -13,7 +13,6 @@ BASE_URL = "https://stripe.fwqaaq.com"
 RESEND_FROM_EMAIL = "noreply@fwqaaq.com"
 RESEND_FROM_NAME = "Billing"
 SUPPORT_EMAIL = "support@fwqaaq.com"
-ALLOW_FULFILLMENT_SECRET_API_AUTH = "0"
 
 # Set secrets via CLI — never commit them:
 #   wrangler secret put STRIPE_SECRET_KEY      # sk_live_... (shared across all products)
