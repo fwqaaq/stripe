@@ -4,7 +4,9 @@ import {
   getActivation,
   getActiveProduct,
   getLicenseByKey,
+  insertActivationWithinLimit,
   touchActivation,
+  touchActivationIfPresent,
   upsertActivation,
 } from '../db.ts'
 import type { License, LicenseVerifyCode } from '../types.ts'
@@ -212,10 +214,73 @@ export async function activateLicense(
     return { valid: false, code: state.code, message: state.message, httpStatus: 200 }
   }
 
-  const existing = await getActivation(db, license.key, instanceId)
-  let used = await countActivationsByLicense(db, license.key)
+  const touched = await touchActivationIfPresent(db, license.key, instanceId, instanceName)
+  if (touched) {
+    const used = await countActivationsByLicense(db, license.key)
+    return {
+      valid: true,
+      code: 'OK',
+      productId: license.product_id,
+      planCode: license.plan_code,
+      entitlements: parseEntitlements(license.entitlements),
+      status: license.status,
+      mode: license.mode,
+      email: license.email,
+      expiresAt: license.expires_at,
+      cancelAtPeriodEnd: Boolean(license.cancel_at_period_end),
+      activations: { used, max: license.max_activations },
+    }
+  }
 
-  if (!existing && license.max_activations !== null && used >= license.max_activations) {
+  if (license.max_activations === null) {
+    await upsertActivation(db, {
+      id: crypto.randomUUID(),
+      licenseKey: license.key,
+      instanceId,
+      instanceName,
+    })
+    const used = await countActivationsByLicense(db, license.key)
+    return {
+      valid: true,
+      code: 'OK',
+      productId: license.product_id,
+      planCode: license.plan_code,
+      entitlements: parseEntitlements(license.entitlements),
+      status: license.status,
+      mode: license.mode,
+      email: license.email,
+      expiresAt: license.expires_at,
+      cancelAtPeriodEnd: Boolean(license.cancel_at_period_end),
+      activations: { used, max: null },
+    }
+  }
+
+  const inserted = await insertActivationWithinLimit(db, {
+    id: crypto.randomUUID(),
+    licenseKey: license.key,
+    instanceId,
+    instanceName,
+    maxActivations: license.max_activations,
+  })
+  if (!inserted) {
+    // Handle concurrent activation race for the same instanceId
+    const racedSameInstance = await touchActivationIfPresent(db, license.key, instanceId, instanceName)
+    const used = await countActivationsByLicense(db, license.key)
+    if (racedSameInstance) {
+      return {
+        valid: true,
+        code: 'OK',
+        productId: license.product_id,
+        planCode: license.plan_code,
+        entitlements: parseEntitlements(license.entitlements),
+        status: license.status,
+        mode: license.mode,
+        email: license.email,
+        expiresAt: license.expires_at,
+        cancelAtPeriodEnd: Boolean(license.cancel_at_period_end),
+        activations: { used, max: license.max_activations },
+      }
+    }
     return {
       valid: false,
       code: 'ACTIVATION_LIMIT_REACHED',
@@ -225,14 +290,7 @@ export async function activateLicense(
     }
   }
 
-  await upsertActivation(db, {
-    id: existing?.id ?? crypto.randomUUID(),
-    licenseKey: license.key,
-    instanceId,
-    instanceName,
-  })
-  if (!existing) used += 1
-
+  const used = await countActivationsByLicense(db, license.key)
   return {
     valid: true,
     code: 'OK',

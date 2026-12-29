@@ -40,6 +40,7 @@ import {
   checkRateLimit,
   encryptProjectSecret,
   getClientIp,
+  isFulfillmentSecretApiAuthAllowed,
   isValidSlug,
   normalizeMaxActivations,
   normalizePrefix,
@@ -111,10 +112,11 @@ function parseBinaryFlag(value: unknown): 0 | 1 | 'invalid' {
 }
 
 function serializeProduct(product: Product) {
-  const { fulfillment_secret_enc, ...rest } = product
+  const { fulfillment_secret_enc, api_key_enc, ...rest } = product
   return {
     ...rest,
     has_fulfillment_secret: Boolean(fulfillment_secret_enc),
+    has_api_key: Boolean(api_key_enc),
   }
 }
 
@@ -477,10 +479,13 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
       if (parsedFlag === 'invalid') {
         return c.json({ error: 'public_checkout must be a boolean or 0/1.' }, 400)
       }
-      if (parsedFlag === 0 && !existing.fulfillment_secret_enc) {
+      const hasApiAuthSecret =
+        Boolean(existing.api_key_enc) ||
+        (isFulfillmentSecretApiAuthAllowed(c.env) && Boolean(existing.fulfillment_secret_enc))
+      if (parsedFlag === 0 && !hasApiAuthSecret) {
         return c.json(
           {
-            error: 'Generate a fulfillment secret before enabling API-only checkout.',
+            error: 'Generate an API key or fulfillment secret before enabling API-only checkout.',
             code: 'FULFILLMENT_SECRET_REQUIRED',
           },
           400,
@@ -524,6 +529,32 @@ export function createAdminRoutes(deps?: RouteDeps): Hono<AppEnv> {
 
     await updateProduct(c.env.DB, id, ['fulfillment_secret_enc'], [encrypted])
     return c.json({ ok: true, productId: id, secret })
+  })
+
+  router.post('/admin/api/products/:id/api-key', async (c) => {
+    const denied = await requireAdmin(c)
+    if (denied) return denied
+
+    const id = c.req.param('id')
+    const product = await getProduct(c.env.DB, id)
+    if (!product) return c.json({ error: 'Product not found.' }, 404)
+
+    const masterKey = c.env.FULFILLMENT_MASTER_KEY?.trim()
+    if (!masterKey) {
+      return c.json(
+        { error: 'FULFILLMENT_MASTER_KEY is not configured.', code: 'MISSING_MASTER_KEY' },
+        500,
+      )
+    }
+
+    const randomBytes = crypto.getRandomValues(new Uint8Array(24))
+    const secretHex = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    const apiKey = `sk_v2_${secretHex}`
+    const prefix = apiKey.slice(0, 14)
+    const encrypted = await encryptProjectSecret(apiKey, masterKey)
+
+    await updateProduct(c.env.DB, id, ['api_key_enc', 'api_key_prefix'], [encrypted, prefix])
+    return c.json({ ok: true, productId: id, apiKey, prefix })
   })
 
   router.delete('/admin/api/products/:id', async (c) => {

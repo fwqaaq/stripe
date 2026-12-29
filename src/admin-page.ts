@@ -2209,10 +2209,21 @@ function managementMarkup(): string {
                         <span style="font-size:13.5px;font-weight:600">履约签名密钥</span>
                         <span class="badge orange" id="fulfillmentSecretStatus">未配置</span>
                       </div>
-                      <div class="meta" id="fulfillmentSecretHint" style="margin-top:3px">用于 Webhook HMAC-SHA256 签名与订单 Pull 接口鉴权</div>
+                      <div class="meta" id="fulfillmentSecretHint" style="margin-top:3px">用于 Webhook HMAC-SHA256 签名与过渡期兼容鉴权</div>
                     </div>
                     <button class="btn secondary sm" id="fulfillmentSecretBtn" type="button">生成履约密钥</button>
                   </div>
+                </div>
+
+                <div class="fulfill-secret-row" style="margin-bottom:14px">
+                  <div>
+                    <div class="key-line">
+                      <span style="font-size:13.5px;font-weight:600">独立 API Key</span>
+                      <span class="badge orange" id="productApiKeyStatus">未配置</span>
+                    </div>
+                    <div class="meta" id="productApiKeyHint" style="margin-top:3px">用于 POST /v1/checkout-sessions、订单 Pull 与状态查询鉴权</div>
+                  </div>
+                  <button class="btn secondary sm" id="productApiKeyBtn" type="button">生成 API Key</button>
                 </div>
 
                 <!-- Smooth Spring Accordion for Advanced Project Settings -->
@@ -2628,7 +2639,7 @@ function modalsMarkup(): string {
       <div class="sheet-grab-zone" data-sheet-drag><span class="sheet-grabber"></span></div>
       <div class="sheet-h">
         <div>
-          <h3>履约密钥（仅显示一次）</h3>
+          <h3 id="fulfillmentSecretDialogTitle">履约密钥（仅显示一次）</h3>
           <div class="meta mono" id="fulfillmentSecretProdMeta" style="margin-top:2px"></div>
         </div>
         <button class="btn secondary xs pill" type="button" data-close-dialog="fulfillmentSecretDialog">关闭</button>
@@ -3300,6 +3311,33 @@ function managementScript(): string {
         }
       }
 
+      function updateApiKeyStatusUI(prod) {
+        var badgeEl = document.getElementById('productApiKeyStatus');
+        var hintEl = document.getElementById('productApiKeyHint');
+        var btnEl = document.getElementById('productApiKeyBtn');
+        if (!badgeEl || !hintEl || !btnEl) return;
+        if (!selectedId || !prod) {
+          badgeEl.className = 'badge';
+          badgeEl.textContent = '待保存项目';
+          hintEl.textContent = '请先保存创建项目，再生成用于服务端 API 调用的独立 API Key';
+          btnEl.textContent = '保存后可生成';
+          btnEl.disabled = true;
+          return;
+        }
+        btnEl.disabled = false;
+        if (prod.has_api_key) {
+          badgeEl.className = 'badge green';
+          badgeEl.textContent = prod.api_key_prefix ? ('已配置 ' + prod.api_key_prefix + '...') : '已配置';
+          hintEl.textContent = '已生成加密存储的独立 API Key；轮换后旧 API Key 将立即失效';
+          btnEl.textContent = '轮换 API Key';
+        } else {
+          badgeEl.className = 'badge orange';
+          badgeEl.textContent = '未配置';
+          hintEl.textContent = '用于 POST /v1/checkout-sessions、订单 Pull 与状态查询鉴权';
+          btnEl.textContent = '生成 API Key';
+        }
+      }
+
       function syncProductKindUI(kind) {
         var normKind = kind === 'digital' ? 'digital' : (kind === 'donation' ? 'donation' : 'license');
         var isDigital = normKind === 'digital';
@@ -3311,8 +3349,9 @@ function managementScript(): string {
         if (maxActField) maxActField.hidden = isDigital;
         if (redirectField) redirectField.hidden = isDigital;
         if (digitalPanel) digitalPanel.hidden = !isDigital;
+        var prod = products.find(function (p) { return p.id === selectedId; }) || null;
+        updateApiKeyStatusUI(prod);
         if (isDigital) {
-          var prod = products.find(function (p) { return p.id === selectedId; }) || null;
           updateFulfillmentSecretStatusUI(prod);
         }
       }
@@ -5112,6 +5151,8 @@ function managementScript(): string {
               var res = await api('/admin/api/products/' + encodeURIComponent(prod.id) + '/fulfillment-secret', {
                 method: 'POST',
               });
+              var titleEl = document.getElementById('fulfillmentSecretDialogTitle');
+              if (titleEl) titleEl.textContent = '履约密钥（仅显示一次）';
               document.getElementById('fulfillmentSecretProdMeta').textContent = '项目：' + prod.name + ' (' + prod.id + ')';
               document.getElementById('fulfillmentSecretValue').textContent = res.secret || '';
               openSheet('fulfillmentSecretDialog');
@@ -5140,6 +5181,54 @@ function managementScript(): string {
             );
           } else {
             runGenerateSecret();
+          }
+        });
+      }
+
+      var apiKeyBtn = document.getElementById('productApiKeyBtn');
+      if (apiKeyBtn) {
+        apiKeyBtn.addEventListener('click', function () {
+          if (!selectedId) return;
+          var prod = products.find(function (p) { return p.id === selectedId; });
+          if (!prod) return;
+          var runGenerateApiKey = async function () {
+            var errBox = document.getElementById('productFormError');
+            if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+            setBusy(apiKeyBtn, true, apiKeyBtn, '生成中...');
+            try {
+              var res = await api('/admin/api/products/' + encodeURIComponent(prod.id) + '/api-key', {
+                method: 'POST',
+              });
+              var titleEl = document.getElementById('fulfillmentSecretDialogTitle');
+              if (titleEl) titleEl.textContent = '独立 API Key（仅显示一次）';
+              document.getElementById('fulfillmentSecretProdMeta').textContent = '项目：' + prod.name + ' (' + prod.id + ')';
+              document.getElementById('fulfillmentSecretValue').textContent = res.apiKey || '';
+              openSheet('fulfillmentSecretDialog');
+              await loadProducts();
+            } catch (err) {
+              var msg = (err.code === 'MISSING_MASTER_KEY' || /FULFILLMENT_MASTER_KEY/i.test(err.message))
+                ? '服务端未配置 FULFILLMENT_MASTER_KEY，无法生成或轮换 API Key，请先在 Worker Secret 中配置后再试。'
+                : err.message;
+              if (errBox) {
+                errBox.textContent = msg;
+                errBox.hidden = false;
+              }
+              showToast(msg, true);
+              if (prod.has_api_key) throw new Error(msg);
+            } finally {
+              setBusy(apiKeyBtn, false, apiKeyBtn);
+            }
+          };
+
+          if (prod.has_api_key) {
+            openConfirm(
+              '轮换独立 API Key',
+              '确认要轮换「' + prod.name + '」的独立 API Key 吗？旧 API Key 将在生成新 Key 后立即失效。',
+              '确认轮换',
+              runGenerateApiKey
+            );
+          } else {
+            runGenerateApiKey();
           }
         });
       }

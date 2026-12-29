@@ -9,7 +9,7 @@ import {
   getPlanByCode,
   getPlanById,
   listPlansByProduct,
-  listProductsWithFulfillmentSecret,
+  listProductsWithApiAuthSecrets,
 } from '../db.ts'
 import { activateLicense, deactivateLicense, verifyLicense } from '../services/license-service.ts'
 import { buildFulfillmentOrderPayload, type FetchLike } from '../services/fulfillment.ts'
@@ -18,6 +18,7 @@ import {
   checkRateLimit,
   decryptProjectSecret,
   getClientIp,
+  isFulfillmentSecretApiAuthAllowed,
   parseAllowedOrigins,
   parseEntitlements,
   parseStatusTokenMeta,
@@ -203,29 +204,45 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
           code: 'FULFILLMENT_MASTER_KEY_NOT_CONFIGURED',
         }
       }
-      if (!product.fulfillment_secret_enc) {
+      const allowFulfillmentFallback = isFulfillmentSecretApiAuthAllowed(c.env)
+      const encryptedSecrets = [
+        product.api_key_enc,
+        allowFulfillmentFallback ? product.fulfillment_secret_enc : null,
+      ].filter((v): v is string => Boolean(v))
+
+      if (encryptedSecrets.length === 0) {
         return {
           ok: false as const,
           status: product.public_checkout === 0 ? (503 as const) : (401 as const),
           error:
             product.public_checkout === 0
-              ? 'Fulfillment secret is not configured for this API-only product.'
+              ? 'API key or fulfillment secret is not configured for this API-only product.'
               : 'Unauthorized.',
           code: product.public_checkout === 0 ? 'FULFILLMENT_SECRET_NOT_CONFIGURED' : 'UNAUTHORIZED',
         }
       }
-      let expectedSecret: string
-      try {
-        expectedSecret = await decryptProjectSecret(product.fulfillment_secret_enc, masterKey)
-      } catch {
-        return {
-          ok: false as const,
-          status: 500 as const,
-          error: 'Failed to verify product fulfillment secret.',
-          code: 'FULFILLMENT_SECRET_DECRYPT_FAILED',
+
+      let matched = false
+      let decryptError = false
+      for (const encryptedSecret of encryptedSecrets) {
+        try {
+          const expectedSecret = await decryptProjectSecret(encryptedSecret, masterKey)
+          if (verifyBearerSecret(params.authHeader, expectedSecret)) {
+            matched = true
+          }
+        } catch {
+          decryptError = true
         }
       }
-      if (!verifyBearerSecret(params.authHeader, expectedSecret)) {
+      if (!matched) {
+        if (decryptError) {
+          return {
+            ok: false as const,
+            status: 500 as const,
+            error: 'Failed to verify product API key or fulfillment secret.',
+            code: 'FULFILLMENT_SECRET_DECRYPT_FAILED',
+          }
+        }
         return { ok: false as const, status: 401 as const, error: 'Unauthorized.', code: 'UNAUTHORIZED' }
       }
       authenticated = true
@@ -385,8 +402,27 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
     return { ok: true as const, sessionId: session.id, url: session.url, planCode: plan.code }
   }
 
+  async function enforceIpRateLimit(
+    c: Context<AppEnv>,
+    bucketPrefix: string,
+    limit: number,
+    windowSeconds: number,
+  ): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds: number }> {
+    const ip = getClientIp(c)
+    const rl = await checkRateLimit(c.env.DB, `${bucketPrefix}:${ip}`, limit, windowSeconds, nowFn().getTime())
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds))
+      return { allowed: false, retryAfterSeconds: rl.retryAfterSeconds }
+    }
+    return { allowed: true }
+  }
+
   router.get('/v1/checkout/:productId', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'checkout:ip', 30, 60)
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
+      }
       const res = await createCheckoutSessionForPlan(c, {
         productId: c.req.param('productId'),
         planCode: c.req.query('plan') || undefined,
@@ -404,6 +440,10 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.get('/v1/checkout/:productId/:planCode', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'checkout:ip', 30, 60)
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
+      }
       const res = await createCheckoutSessionForPlan(c, {
         productId: c.req.param('productId'),
         planCode: c.req.param('planCode'),
@@ -421,6 +461,10 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.post('/v1/checkout-sessions', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'checkout:ip', 30, 60)
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
+      }
       const body = await c.req.json<{
         productId?: string
         planCode?: string
@@ -463,22 +507,34 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   async function authenticateProductBearer(
     db: D1Database,
-    masterKey: string | undefined,
+    env: AppEnv['Bindings'],
     authHeader: string | undefined,
   ): Promise<string | null> {
-    const trimmedKey = masterKey?.trim()
+    const trimmedKey = env.FULFILLMENT_MASTER_KEY?.trim()
     if (!authHeader || !trimmedKey) return null
-    const candidates = await listProductsWithFulfillmentSecret(db)
+    const allowFulfillmentFallback = isFulfillmentSecretApiAuthAllowed(env)
+    const candidates = await listProductsWithApiAuthSecrets(db)
     let authedProductId: string | null = null
     for (const candidate of candidates) {
-      if (!candidate.fulfillment_secret_enc) continue
-      try {
-        const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, trimmedKey)
-        if (verifyBearerSecret(authHeader, plaintextSecret)) {
-          authedProductId = candidate.id
+      if (candidate.api_key_enc) {
+        try {
+          const plaintextApiKey = await decryptProjectSecret(candidate.api_key_enc, trimmedKey)
+          if (verifyBearerSecret(authHeader, plaintextApiKey)) {
+            authedProductId = candidate.id
+          }
+        } catch {
+          // Ignore malformed/unreadable secret entries for non-matching products
         }
-      } catch {
-        // Ignore malformed/unreadable secret entries for non-matching products
+      }
+      if (allowFulfillmentFallback && candidate.fulfillment_secret_enc) {
+        try {
+          const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, trimmedKey)
+          if (verifyBearerSecret(authHeader, plaintextSecret)) {
+            authedProductId = candidate.id
+          }
+        } catch {
+          // Ignore malformed/unreadable secret entries for non-matching products
+        }
       }
     }
     return authedProductId
@@ -486,6 +542,11 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.get('/v1/checkout-sessions/:sessionId/status', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'status:ip', 60, 5 * 60)
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
+      }
+
       const sessionId = c.req.param('sessionId').trim()
       if (!sessionId) return c.json({ error: 'sessionId is required.', code: 'MISSING_PARAMETERS' }, 400)
 
@@ -498,7 +559,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
       const nowSec = Math.floor(nowFn().getTime() / 1000)
       let authedProductId: string | null = null
       if (authHeader) {
-        authedProductId = await authenticateProductBearer(c.env.DB, c.env.FULFILLMENT_MASTER_KEY, authHeader)
+        authedProductId = await authenticateProductBearer(c.env.DB, c.env, authHeader)
         if (!authedProductId) {
           return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
         }
@@ -607,10 +668,15 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.get('/v1/orders/by-session/:sessionId', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'orders_pull:ip', 60, 60)
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
+      }
+
       const authHeader = c.req.header('authorization')
       const authedProductId = await authenticateProductBearer(
         c.env.DB,
-        c.env.FULFILLMENT_MASTER_KEY,
+        c.env,
         authHeader,
       )
       if (!authedProductId) {
@@ -667,6 +733,13 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.post('/v1/licenses/verify', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'verify:ip', 60, 60)
+      if (!rl.allowed) {
+        return c.json(
+          { valid: false, code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' },
+          429,
+        )
+      }
       const body = await c.req.json<{
         productId?: string
         licenseKey?: string
@@ -687,6 +760,13 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.post('/v1/licenses/activate', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'activate:ip', 30, 15 * 60)
+      if (!rl.allowed) {
+        return c.json(
+          { valid: false, code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' },
+          429,
+        )
+      }
       const body = await c.req.json<{
         productId?: string
         licenseKey?: string
@@ -707,6 +787,13 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.post('/v1/licenses/deactivate', async (c) => {
     try {
+      const rl = await enforceIpRateLimit(c, 'deactivate:ip', 30, 15 * 60)
+      if (!rl.allowed) {
+        return c.json(
+          { ok: false, code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' },
+          429,
+        )
+      }
       const body = await c.req.json<{
         productId?: string
         licenseKey?: string
@@ -726,8 +813,7 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
 
   router.post('/v1/portal', async (c) => {
     try {
-      const ip = getClientIp(c)
-      const rl = await checkRateLimit(c.env.DB, `portal:${ip}`, 10, 15 * 60, nowFn().getTime())
+      const rl = await enforceIpRateLimit(c, 'portal', 10, 15 * 60)
       if (!rl.allowed) {
         return c.json({ error: 'Too many requests. Please try again later.', code: 'RATE_LIMITED' }, 429)
       }

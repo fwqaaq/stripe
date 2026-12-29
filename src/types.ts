@@ -49,6 +49,7 @@ export type Bindings = {
   ADMIN_SECRET: string
   SUPPORT_EMAIL: string
   FULFILLMENT_MASTER_KEY?: string
+  ALLOW_FULFILLMENT_SECRET_API_AUTH?: string
 }
 
 export interface Product {
@@ -65,6 +66,8 @@ export interface Product {
   send_buyer_email: 0 | 1
   fulfillment_webhook_url: string | null
   fulfillment_secret_enc: string | null
+  api_key_enc: string | null
+  api_key_prefix: string | null
   fulfillment_redirect_url: string | null
   public_checkout: 0 | 1
   checkout_display_name: string | null
@@ -155,6 +158,8 @@ export type CreateProductInput = {
   send_buyer_email?: 0 | 1
   fulfillment_webhook_url?: string | null
   fulfillment_secret_enc?: string | null
+  api_key_enc?: string | null
+  api_key_prefix?: string | null
   fulfillment_redirect_url?: string | null
   public_checkout?: 0 | 1
   checkout_display_name?: string | null

@@ -187,6 +187,13 @@ export function getClientIp(c: Context<AppEnv>): string {
   return 'unknown'
 }
 
+export function isFulfillmentSecretApiAuthAllowed(
+  env: Pick<Bindings, 'ALLOW_FULFILLMENT_SECRET_API_AUTH'>,
+): boolean {
+  const flag = env.ALLOW_FULFILLMENT_SECRET_API_AUTH?.trim().toLowerCase()
+  return flag !== 'false' && flag !== '0'
+}
+
 export async function checkRateLimit(
   db: D1Database,
   bucketKey: string,
@@ -194,33 +201,36 @@ export async function checkRateLimit(
   windowSeconds: number,
   nowMs: number = Date.now(),
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const normalizedLimit = Math.max(0, Math.floor(limit))
+  if (normalizedLimit === 0) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.floor(windowSeconds)) }
+  }
+
   const nowSec = Math.floor(nowMs / 1000)
-  const existing = await db
-    .prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?')
-    .bind(bucketKey)
+  const nextResetAt = nowSec + Math.max(1, Math.floor(windowSeconds))
+  const row = await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET
+         count = CASE
+           WHEN rate_limits.reset_at <= ? THEN 1
+           WHEN rate_limits.count >= ? THEN ?
+           ELSE rate_limits.count + 1
+         END,
+         reset_at = CASE
+           WHEN rate_limits.reset_at <= ? THEN excluded.reset_at
+           ELSE rate_limits.reset_at
+         END
+       RETURNING count, reset_at`,
+    )
+    .bind(bucketKey, nextResetAt, nowSec, normalizedLimit, normalizedLimit + 1, nowSec)
     .first<{ count: number; reset_at: number }>()
 
-  if (!existing || existing.reset_at <= nowSec) {
-    const resetAt = nowSec + windowSeconds
-    await db
-      .prepare(
-        `INSERT INTO rate_limits (bucket_key, count, reset_at)
-         VALUES (?, 1, ?)
-         ON CONFLICT(bucket_key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`,
-      )
-      .bind(bucketKey, resetAt)
-      .run()
-    return { allowed: true, retryAfterSeconds: 0 }
+  if (!row || row.count > normalizedLimit) {
+    const resetAt = row?.reset_at ?? nextResetAt
+    return { allowed: false, retryAfterSeconds: Math.max(1, resetAt - nowSec) }
   }
-
-  if (existing.count >= limit) {
-    return { allowed: false, retryAfterSeconds: Math.max(1, existing.reset_at - nowSec) }
-  }
-
-  await db
-    .prepare('UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?')
-    .bind(bucketKey)
-    .run()
 
   return { allowed: true, retryAfterSeconds: 0 }
 }

@@ -32,6 +32,7 @@ import {
   resolvePlanBillingCycle,
 } from '../src/services/pricing.ts'
 import {
+  checkRateLimit,
   decryptProjectSecret,
   encryptProjectSecret,
   signFulfillmentWebhook,
@@ -39,6 +40,7 @@ import {
   verifyBearerSecret,
   verifyFulfillmentWebhookSignature,
 } from '../src/services/security.ts'
+import { activateLicense } from '../src/services/license-service.ts'
 import type { Bindings } from '../src/types.ts'
 
 const MIGRATION_0001 = readFileSync(resolve(process.cwd(), 'migrations/0001_v2_initial.sql'), 'utf8')
@@ -47,8 +49,17 @@ const MIGRATION_0003 = readFileSync(resolve(process.cwd(), 'migrations/0003_orde
 const MIGRATION_0004 = readFileSync(resolve(process.cwd(), 'migrations/0004_order_email_sent_at.sql'), 'utf8')
 const MIGRATION_0005 = readFileSync(resolve(process.cwd(), 'migrations/0005_checkout_visibility.sql'), 'utf8')
 const MIGRATION_0006 = readFileSync(resolve(process.cwd(), 'migrations/0006_checkout_branding.sql'), 'utf8')
+const MIGRATION_0007 = readFileSync(resolve(process.cwd(), 'migrations/0007_product_api_key.sql'), 'utf8')
 
-const MIGRATION_SQL = [MIGRATION_0001, MIGRATION_0002, MIGRATION_0003, MIGRATION_0004, MIGRATION_0005, MIGRATION_0006].join('\n')
+const MIGRATION_SQL = [
+  MIGRATION_0001,
+  MIGRATION_0002,
+  MIGRATION_0003,
+  MIGRATION_0004,
+  MIGRATION_0005,
+  MIGRATION_0006,
+  MIGRATION_0007,
+].join('\n')
 
 function createMockD1(): D1Database {
   const sqlite = new DatabaseSync(':memory:')
@@ -88,6 +99,7 @@ function createHarness(options?: {
   fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
   allowLocalhostWebhook?: boolean
   masterKey?: string
+  allowFulfillmentSecretApiAuth?: string
 }) {
   const db = createMockD1()
   const sentEmails: Array<{ from: string; to: string; subject: string; html: string }> = []
@@ -203,6 +215,7 @@ function createHarness(options?: {
     ADMIN_SECRET: 'super-admin-secret',
     SUPPORT_EMAIL: 'support@fwqaaq.com',
     FULFILLMENT_MASTER_KEY: options?.masterKey,
+    ALLOW_FULFILLMENT_SECRET_API_AUTH: options?.allowFulfillmentSecretApiAuth,
   }
 
   const app = createApp({
@@ -2698,22 +2711,22 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       201,
     )
 
-    // 2. Public landing & discovery endpoints for hidden product -> 404 + noindex;
-    //    auxiliary post-checkout / support routes remain accessible without a back-link to /p/:productId
+    // 2. Public landing, discovery, and post-checkout endpoints for hidden api_only product -> all 404 + noindex
     const landingHidden = await h.req('/p/singbox-wallet')
     assert.equal(landingHidden.status, 404, 'expected 404 for /p/singbox-wallet')
     assert.equal(landingHidden.headers.get('X-Robots-Tag'), 'noindex, nofollow')
 
     for (const path of [
+      '/p/singbox-wallet/success',
       '/p/singbox-wallet/cancel',
       '/p/singbox-wallet/resend-key',
       '/p/singbox-wallet/portal',
       '/p/singbox-wallet/privacy',
+      '/p/singbox-wallet/support',
     ]) {
       const r = await h.req(path)
-      assert.equal(r.status, 200, `expected 200 for ${path}`)
-      const html = await r.text()
-      assert.ok(!html.includes('href="https://stripe.test.dev/p/singbox-wallet"'), `${path} must not link back to hidden landing page`)
+      assert.equal(r.status, 404, `expected 404 for ${path}`)
+      assert.equal(r.headers.get('X-Robots-Tag'), 'noindex, nofollow')
     }
     const prodApiHidden = await h.req('/v1/products/singbox-wallet')
     assert.equal(prodApiHidden.status, 404)
@@ -3581,5 +3594,462 @@ describe('Phase 1 Security Fixes', () => {
     })
     assert.equal(statusCorsProbe.status, 401)
     assert.equal(statusCorsProbe.headers.get('access-control-allow-origin'), null)
+  })
+})
+
+describe('Phase 2 Security Hardening', () => {
+  const p2MasterKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  const adminHeaders = { 'X-Admin-Secret': 'super-admin-secret', 'Content-Type': 'application/json' }
+
+  it('atomizes license activation under concurrent requests and prevents max_activations bypass', async () => {
+    const h = createHarness({ masterKey: p2MasterKey })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'act-app', name: 'Act App', kind: 'license', max_activations: 2 }),
+    })
+    await h.req('/admin/api/products/act-app/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'std',
+        name: 'Standard',
+        mode: 'payment',
+        stripe_price_id: 'price_act_std',
+        max_activations: 2,
+      }),
+    })
+    const issueRes = await h.req('/admin/api/licenses', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ productId: 'act-app', planCode: 'std', email: 'act@example.com' }),
+    })
+    const { key } = (await issueRes.json()) as { key: string }
+
+    // 5 concurrent activation requests for 5 different devices with max_activations = 2
+    const results = await Promise.all(
+      ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5'].map((instanceId) =>
+        activateLicense(h.env.DB, {
+          productId: 'act-app',
+          licenseKey: key,
+          instanceId,
+          instanceName: instanceId,
+        }),
+      ),
+    )
+    const successes = results.filter((r) => r.valid)
+    const rejections = results.filter((r) => !r.valid)
+    assert.equal(successes.length, 2)
+    assert.equal(rejections.length, 3)
+    for (const rej of rejections) {
+      assert.equal(rej.code, 'ACTIVATION_LIMIT_REACHED')
+      assert.equal(rej.httpStatus, 409)
+    }
+
+    // Concurrent re-activation of the same already-active device still succeeds without consuming a new slot
+    const sameDeviceRes = await Promise.all(
+      [1, 2, 3].map(() =>
+        activateLicense(h.env.DB, {
+          productId: 'act-app',
+          licenseKey: key,
+          instanceId: 'dev-1',
+          instanceName: 'Updated Dev 1',
+        }),
+      ),
+    )
+    for (const r of sameDeviceRes) {
+      assert.equal(r.valid, true)
+      assert.equal(r.activations?.used, 2)
+    }
+  })
+
+  it('atomizes checkRateLimit under concurrency and resets cleanly after window expiry', async () => {
+    const db = createMockD1()
+    const baseMs = new Date('2026-08-01T00:00:00.000Z').getTime()
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => checkRateLimit(db, 'atomic:bucket', 3, 60, baseMs)),
+    )
+    const allowedCount = results.filter((r) => r.allowed).length
+    const deniedCount = results.filter((r) => !r.allowed).length
+    assert.equal(allowedCount, 3)
+    assert.equal(deniedCount, 7)
+
+    // After window expiry, resets atomically
+    const afterWindow = await Promise.all(
+      Array.from({ length: 5 }, () => checkRateLimit(db, 'atomic:bucket', 3, 60, baseMs + 61_000)),
+    )
+    assert.equal(afterWindow.filter((r) => r.allowed).length, 3)
+    assert.equal(afterWindow.filter((r) => !r.allowed).length, 2)
+  })
+
+  it('splits independent api_key with migration & transition switch', async () => {
+    // 1. Transition switch ON (default): both api_key and fulfillment_secret work for API auth
+    const h = createHarness({ masterKey: p2MasterKey })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'split-prod',
+        name: 'Split Prod',
+        kind: 'digital',
+        send_buyer_email: 0,
+        fulfillment_webhook_url: 'https://split.example.com/webhook',
+      }),
+    })
+    const apiKeyRes = await h.req('/admin/api/products/split-prod/api-key', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    assert.equal(apiKeyRes.status, 200)
+    const { apiKey, prefix } = (await apiKeyRes.json()) as { apiKey: string; prefix: string }
+    assert.ok(apiKey.startsWith('sk_v2_'))
+    assert.equal(prefix, apiKey.slice(0, 14))
+
+    // Product serialization exposes has_api_key + api_key_prefix, never leaks api_key_enc
+    const prodDetail = (await (
+      await h.req('/admin/api/products/split-prod', { headers: adminHeaders })
+    ).json()) as Record<string, unknown>
+    assert.equal(prodDetail.has_api_key, true)
+    assert.equal(prodDetail.api_key_prefix, prefix)
+    assert.equal(prodDetail.api_key_enc, undefined)
+
+    // Can switch to public_checkout=0 with api_key alone (even before fulfillment-secret is generated)
+    const hideRes = await h.req('/admin/api/products/split-prod', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ public_checkout: 0 }),
+    })
+    assert.equal(hideRes.status, 200)
+
+    await h.req('/admin/api/products/split-prod/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'tier-1',
+        name: 'Tier 1',
+        mode: 'payment',
+        amount: 10,
+        currency: 'usd',
+        is_public: 0,
+      }),
+    })
+
+    const fulSecRes = await h.req('/admin/api/products/split-prod/fulfillment-secret', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
+    const { secret: fulSecret } = (await fulSecRes.json()) as { secret: string }
+
+    // Both apiKey and fulSecret work while transition switch is ON
+    const csApiRes = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ productId: 'split-prod', planCode: 'tier-1' }),
+    })
+    assert.equal(csApiRes.status, 201)
+    const { sessionId } = (await csApiRes.json()) as { sessionId: string }
+
+    h.checkoutSessions.set(sessionId, {
+      id: sessionId,
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'split@example.com' },
+      payment_intent: 'pi_split_1',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_auto_1', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'split-prod', plan_code: 'tier-1' },
+    })
+
+    assert.equal(
+      (
+        await h.req(`/v1/orders/by-session/${sessionId}`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+        })
+      ).status,
+      200,
+    )
+    assert.equal(
+      (
+        await h.req(`/v1/checkout-sessions/${sessionId}/status`, {
+          headers: { Authorization: `Bearer ${fulSecret}` },
+        })
+      ).status,
+      200,
+    )
+
+    // 2. Transition switch OFF: fulfillment_secret is REJECTED (401) for API calls, only api_key works
+    const hStrict = createHarness({
+      masterKey: p2MasterKey,
+      allowFulfillmentSecretApiAuth: '0',
+    })
+    await hStrict.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'strict-prod',
+        name: 'Strict Prod',
+        kind: 'digital',
+        send_buyer_email: 0,
+      }),
+    })
+    const strictFul = (
+      (await (
+        await hStrict.req('/admin/api/products/strict-prod/fulfillment-secret', {
+          method: 'POST',
+          headers: adminHeaders,
+        })
+      ).json()) as { secret: string }
+    ).secret
+    // Cannot switch to api_only with only fulfillment_secret when transition switch is OFF
+    assert.equal(
+      (
+        await hStrict.req('/admin/api/products/strict-prod', {
+          method: 'PATCH',
+          headers: adminHeaders,
+          body: JSON.stringify({ public_checkout: 0 }),
+        })
+      ).status,
+      400,
+    )
+    const strictApi = (
+      (await (
+        await hStrict.req('/admin/api/products/strict-prod/api-key', {
+          method: 'POST',
+          headers: adminHeaders,
+        })
+      ).json()) as { apiKey: string }
+    ).apiKey
+    assert.equal(
+      (
+        await hStrict.req('/admin/api/products/strict-prod', {
+          method: 'PATCH',
+          headers: adminHeaders,
+          body: JSON.stringify({ public_checkout: 0 }),
+        })
+      ).status,
+      200,
+    )
+    await hStrict.req('/admin/api/products/strict-prod/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'tier-1',
+        name: 'Tier 1',
+        mode: 'payment',
+        amount: 10,
+        currency: 'usd',
+        is_public: 0,
+      }),
+    })
+
+    // fulfillment_secret rejected on checkout-sessions, status, and orders/by-session
+    assert.equal(
+      (
+        await hStrict.req('/v1/checkout-sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${strictFul}` },
+          body: JSON.stringify({ productId: 'strict-prod', planCode: 'tier-1' }),
+        })
+      ).status,
+      401,
+    )
+    const okCsStrict = await hStrict.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${strictApi}` },
+      body: JSON.stringify({ productId: 'strict-prod', planCode: 'tier-1' }),
+    })
+    assert.equal(okCsStrict.status, 201)
+    const { sessionId: strictSid } = (await okCsStrict.json()) as { sessionId: string }
+
+    hStrict.checkoutSessions.set(strictSid, {
+      id: strictSid,
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'strict@example.com' },
+      payment_intent: 'pi_strict_1',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_auto_1', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'strict-prod', plan_code: 'tier-1' },
+    })
+
+    assert.equal(
+      (
+        await hStrict.req(`/v1/orders/by-session/${strictSid}`, {
+          headers: { Authorization: `Bearer ${strictFul}` },
+        })
+      ).status,
+      401,
+    )
+    assert.equal(
+      (
+        await hStrict.req(`/v1/checkout-sessions/${strictSid}/status`, {
+          headers: { Authorization: `Bearer ${strictFul}` },
+        })
+      ).status,
+      401,
+    )
+    assert.equal(
+      (
+        await hStrict.req(`/v1/orders/by-session/${strictSid}`, {
+          headers: { Authorization: `Bearer ${strictApi}` },
+        })
+      ).status,
+      200,
+    )
+    assert.equal(
+      (
+        await hStrict.req(`/v1/checkout-sessions/${strictSid}/status`, {
+          headers: { Authorization: `Bearer ${strictApi}` },
+        })
+      ).status,
+      200,
+    )
+
+    // Admin UI includes api_key controls with valid inline JS
+    const adminHtml = await (await h.req('/admin', { headers: adminHeaders })).text()
+    assert.ok(adminHtml.includes('productApiKeyBtn'))
+    const scriptMatches = [...adminHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    for (const m of scriptMatches) {
+      assert.doesNotThrow(() => new Function(m[1]!), 'invalid JS syntax in admin UI')
+    }
+  })
+
+  it('enforces rate limits on sensitive /v1 endpoints and returns 404 on all api_only post-checkout pages', async () => {
+    const h = createHarness({ masterKey: p2MasterKey })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'rl-api', name: 'RL API', kind: 'license' }),
+    })
+    const { apiKey } = (
+      (await (
+        await h.req('/admin/api/products/rl-api/api-key', { method: 'POST', headers: adminHeaders })
+      ).json()) as { apiKey: string }
+    )
+    await h.req('/admin/api/products/rl-api', {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({ public_checkout: 0 }),
+    })
+    await h.req('/admin/api/products/rl-api/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ code: 'p1', name: 'P1', mode: 'payment', stripe_price_id: 'price_rl' }),
+    })
+
+    // All api_only /p/:productId/* pages return 404 + noindex
+    for (const [method, path] of [
+      ['GET', '/p/rl-api'],
+      ['GET', '/p/rl-api/success?session_id=cs_any'],
+      ['GET', '/p/rl-api/cancel'],
+      ['GET', '/p/rl-api/resend-key'],
+      ['POST', '/p/rl-api/resend-key'],
+      ['GET', '/p/rl-api/portal'],
+      ['POST', '/p/rl-api/portal'],
+      ['GET', '/p/rl-api/privacy'],
+      ['GET', '/p/rl-api/support'],
+    ] as const) {
+      const res = await h.req(path, { method })
+      assert.equal(res.status, 404, `expected 404 for ${method} ${path}`)
+      assert.equal(res.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+    }
+
+    // Rate limit on /v1/licenses/activate (limit 30 / 15m)
+    for (let i = 0; i < 30; i += 1) {
+      const res = await h.req('/v1/licenses/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+        body: JSON.stringify({ productId: 'rl-api', licenseKey: 'NONE', instanceId: 'd1' }),
+      })
+      assert.notEqual(res.status, 429)
+    }
+    const actLimited = await h.req('/v1/licenses/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.10' },
+      body: JSON.stringify({ productId: 'rl-api', licenseKey: 'NONE', instanceId: 'd1' }),
+    })
+    assert.equal(actLimited.status, 429)
+    assert.ok(Number(actLimited.headers.get('Retry-After')) >= 1)
+
+    // Rate limit on /v1/licenses/verify (limit 60 / 60s)
+    for (let i = 0; i < 60; i += 1) {
+      const res = await h.req('/v1/licenses/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.11' },
+        body: JSON.stringify({ productId: 'rl-api', licenseKey: 'NONE' }),
+      })
+      assert.notEqual(res.status, 429)
+    }
+    const verifyLimited = await h.req('/v1/licenses/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.11' },
+      body: JSON.stringify({ productId: 'rl-api', licenseKey: 'NONE' }),
+    })
+    assert.equal(verifyLimited.status, 429)
+
+    // Rate limit on /v1/checkout-sessions (limit 30 / 60s)
+    for (let i = 0; i < 30; i += 1) {
+      const res = await h.req('/v1/checkout-sessions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.12',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ productId: 'rl-api', planCode: 'p1' }),
+      })
+      assert.equal(res.status, 201)
+    }
+    const csLimited = await h.req('/v1/checkout-sessions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.12',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ productId: 'rl-api', planCode: 'p1' }),
+    })
+    assert.equal(csLimited.status, 429)
+
+    // Rate limit on /v1/orders/by-session/:sessionId (limit 60 / 60s)
+    for (let i = 0; i < 60; i += 1) {
+      const res = await h.req('/v1/orders/by-session/cs_missing', {
+        headers: { 'CF-Connecting-IP': '198.51.100.13', Authorization: `Bearer ${apiKey}` },
+      })
+      assert.notEqual(res.status, 429)
+    }
+    assert.equal(
+      (
+        await h.req('/v1/orders/by-session/cs_missing', {
+          headers: { 'CF-Connecting-IP': '198.51.100.13', Authorization: `Bearer ${apiKey}` },
+        })
+      ).status,
+      429,
+    )
+
+    // Rate limit on /v1/checkout-sessions/:sessionId/status (limit 60 / 5m)
+    for (let i = 0; i < 60; i += 1) {
+      const res = await h.req('/v1/checkout-sessions/cs_missing/status', {
+        headers: { 'CF-Connecting-IP': '198.51.100.14', Authorization: `Bearer ${apiKey}` },
+      })
+      assert.notEqual(res.status, 429)
+    }
+    assert.equal(
+      (
+        await h.req('/v1/checkout-sessions/cs_missing/status', {
+          headers: { 'CF-Connecting-IP': '198.51.100.14', Authorization: `Bearer ${apiKey}` },
+        })
+      ).status,
+      429,
+    )
   })
 })

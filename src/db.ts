@@ -47,15 +47,24 @@ export async function listProductsWithFulfillmentSecret(db: D1Database): Promise
   return results
 }
 
+export async function listProductsWithApiAuthSecrets(db: D1Database): Promise<Product[]> {
+  const { results } = await db
+    .prepare(
+      'SELECT * FROM products WHERE api_key_enc IS NOT NULL OR fulfillment_secret_enc IS NOT NULL ORDER BY created_at DESC',
+    )
+    .all<Product>()
+  return results
+}
+
 export async function createProduct(db: D1Database, input: CreateProductInput): Promise<void> {
   await db
     .prepare(
       `INSERT INTO products (
         id, name, kind, key_prefix, allowed_origins, from_name,
         support_email, max_activations, activation_redirect_template, stripe_product_id,
-        send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, fulfillment_redirect_url,
-        public_checkout, checkout_display_name, statement_descriptor
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        send_buyer_email, fulfillment_webhook_url, fulfillment_secret_enc, api_key_enc, api_key_prefix,
+        fulfillment_redirect_url, public_checkout, checkout_display_name, statement_descriptor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.id,
@@ -71,6 +80,8 @@ export async function createProduct(db: D1Database, input: CreateProductInput): 
       input.send_buyer_email ?? 1,
       input.fulfillment_webhook_url ?? null,
       input.fulfillment_secret_enc ?? null,
+      input.api_key_enc ?? null,
+      input.api_key_prefix ?? null,
       input.fulfillment_redirect_url ?? null,
       input.public_checkout ?? 1,
       input.checkout_display_name ?? null,
@@ -469,6 +480,52 @@ export async function touchActivation(
     )
     .bind(licenseKey, instanceId)
     .run()
+}
+
+export async function touchActivationIfPresent(
+  db: D1Database,
+  licenseKey: string,
+  instanceId: string,
+  instanceName: string,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE license_activations
+       SET instance_name = CASE WHEN ? != '' THEN ? ELSE instance_name END,
+           last_seen_at = datetime('now')
+       WHERE license_key = ? AND instance_id = ?`,
+    )
+    .bind(instanceName, instanceName, licenseKey, instanceId)
+    .run()
+  return result.meta.changes > 0
+}
+
+export async function insertActivationWithinLimit(
+  db: D1Database,
+  input: {
+    id: string
+    licenseKey: string
+    instanceId: string
+    instanceName: string
+    maxActivations: number
+  },
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `INSERT OR IGNORE INTO license_activations (id, license_key, instance_id, instance_name)
+       SELECT ?, ?, ?, ?
+       WHERE (SELECT COUNT(*) FROM license_activations WHERE license_key = ?) < ?`,
+    )
+    .bind(
+      input.id,
+      input.licenseKey,
+      input.instanceId,
+      input.instanceName,
+      input.licenseKey,
+      input.maxActivations,
+    )
+    .run()
+  return result.meta.changes > 0
 }
 
 export async function deleteActivation(
