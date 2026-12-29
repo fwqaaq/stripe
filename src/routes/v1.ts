@@ -2,7 +2,9 @@ import { Hono } from 'hono'
 import type { Context } from 'hono'
 import {
   getActiveProduct,
+  getDonationBySession,
   getLicenseByKey,
+  getLicenseBySession,
   getOrderBySession,
   getPlanByCode,
   getPlanById,
@@ -18,10 +20,12 @@ import {
   getClientIp,
   parseAllowedOrigins,
   parseEntitlements,
+  parseStatusTokenMeta,
   renderActivationUrl,
   renderFulfillmentRedirectUrl,
   validateRedirectUrl,
   verifyBearerSecret,
+  verifyStatusToken,
 } from '../services/security.ts'
 import {
   fulfillCheckoutSession,
@@ -457,20 +461,99 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
     }
   })
 
+  async function authenticateProductBearer(
+    db: D1Database,
+    masterKey: string | undefined,
+    authHeader: string | undefined,
+  ): Promise<string | null> {
+    const trimmedKey = masterKey?.trim()
+    if (!authHeader || !trimmedKey) return null
+    const candidates = await listProductsWithFulfillmentSecret(db)
+    let authedProductId: string | null = null
+    for (const candidate of candidates) {
+      if (!candidate.fulfillment_secret_enc) continue
+      try {
+        const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, trimmedKey)
+        if (verifyBearerSecret(authHeader, plaintextSecret)) {
+          authedProductId = candidate.id
+        }
+      } catch {
+        // Ignore malformed/unreadable secret entries for non-matching products
+      }
+    }
+    return authedProductId
+  }
+
   router.get('/v1/checkout-sessions/:sessionId/status', async (c) => {
     try {
       const sessionId = c.req.param('sessionId').trim()
-      if (!sessionId) return c.json({ status: 'pending' }, 400)
+      if (!sessionId) return c.json({ error: 'sessionId is required.', code: 'MISSING_PARAMETERS' }, 400)
+
+      const authHeader = c.req.header('authorization')?.trim()
+      const statusToken = c.req.query('st')?.trim()
+      if (!authHeader && !statusToken) {
+        return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+      }
+
+      const nowSec = Math.floor(nowFn().getTime() / 1000)
+      let authedProductId: string | null = null
+      if (authHeader) {
+        authedProductId = await authenticateProductBearer(c.env.DB, c.env.FULFILLMENT_MASTER_KEY, authHeader)
+        if (!authedProductId) {
+          return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+        }
+      } else if (!parseStatusTokenMeta(statusToken, nowSec)) {
+        return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+      }
+
+      const existingOrder = await getOrderBySession(c.env.DB, sessionId)
+      const existingLicense = existingOrder ? null : await getLicenseBySession(c.env.DB, sessionId)
+      const existingDonation =
+        existingOrder || existingLicense ? null : await getDonationBySession(c.env.DB, sessionId)
+      let sessionProductId =
+        existingOrder?.product_id ?? existingLicense?.product_id ?? existingDonation?.product_id ?? null
+
+      const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
+      let session: Awaited<ReturnType<typeof stripe.checkout.sessions.retrieve>> | null = null
+      try {
+        session = await stripe.checkout.sessions.retrieve(sessionId)
+        if (!sessionProductId) {
+          sessionProductId = session.metadata?.product_id?.trim() || null
+        }
+      } catch (err) {
+        console.error('[v1/checkout-sessions/status retrieve]', err)
+      }
+
+      if (authedProductId) {
+        if (sessionProductId && sessionProductId !== authedProductId) {
+          return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+        }
+        if (!sessionProductId && !session) {
+          return c.json({ status: 'pending' })
+        }
+        if (sessionProductId !== authedProductId) {
+          return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+        }
+      } else {
+        if (
+          !sessionProductId ||
+          !(await verifyStatusToken(c.env, statusToken, sessionId, sessionProductId, nowSec))
+        ) {
+          return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
+        }
+      }
+
+      if (!session) {
+        return c.json({ status: 'pending' })
+      }
 
       const waitUntil = safeWaitUntil(c)
-      const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
-      const session = await stripe.checkout.sessions.retrieve(sessionId)
       const result = await fulfillCheckoutSession(c.env, stripe, session, {
         emailSender,
         waitUntil,
         fetchImpl: deps?.fetchImpl,
         allowLocalhost: deps?.allowLocalhostWebhook,
-        nowSec: Math.floor(nowFn().getTime() / 1000),
+        nowSec,
       })
 
       if (result.status !== 'ready') {
@@ -525,24 +608,11 @@ export function createV1Routes(deps?: RouteDeps): Hono<AppEnv> {
   router.get('/v1/orders/by-session/:sessionId', async (c) => {
     try {
       const authHeader = c.req.header('authorization')
-      const masterKey = c.env.FULFILLMENT_MASTER_KEY?.trim()
-      if (!authHeader || !masterKey) {
-        return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
-      }
-
-      const candidates = await listProductsWithFulfillmentSecret(c.env.DB)
-      let authedProductId: string | null = null
-      for (const candidate of candidates) {
-        if (!candidate.fulfillment_secret_enc) continue
-        try {
-          const plaintextSecret = await decryptProjectSecret(candidate.fulfillment_secret_enc, masterKey)
-          if (verifyBearerSecret(authHeader, plaintextSecret)) {
-            authedProductId = candidate.id
-          }
-        } catch {
-          // Ignore malformed/unreadable secret entries for non-matching products
-        }
-      }
+      const authedProductId = await authenticateProductBearer(
+        c.env.DB,
+        c.env.FULFILLMENT_MASTER_KEY,
+        authHeader,
+      )
       if (!authedProductId) {
         return c.json({ error: 'Unauthorized.', code: 'UNAUTHORIZED' }, 401)
       }

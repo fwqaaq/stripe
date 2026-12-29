@@ -225,6 +225,16 @@ export async function getLicenseBySubId(
     .first<License>()
 }
 
+export async function getLicenseByPaymentIntent(
+  db: D1Database,
+  paymentIntentId: string,
+): Promise<License | null> {
+  return db
+    .prepare('SELECT * FROM licenses WHERE stripe_payment_intent_id = ? ORDER BY created_at DESC LIMIT 1')
+    .bind(paymentIntentId)
+    .first<License>()
+}
+
 export async function getLatestActiveLicenseByEmail(
   db: D1Database,
   productId: string,
@@ -319,10 +329,11 @@ export async function updateLicenseStatusByPaymentIntent(
   paymentIntentId: string,
   status: LicenseStatus,
 ): Promise<number> {
-  const result = await db
-    .prepare("UPDATE licenses SET status = ?, updated_at = datetime('now') WHERE stripe_payment_intent_id = ?")
-    .bind(status, paymentIntentId)
-    .run()
+  const sql =
+    status === 'refunded'
+      ? "UPDATE licenses SET status = CASE WHEN status = 'revoked' THEN 'revoked' ELSE ? END, updated_at = datetime('now') WHERE stripe_payment_intent_id = ?"
+      : "UPDATE licenses SET status = ?, updated_at = datetime('now') WHERE stripe_payment_intent_id = ?"
+  const result = await db.prepare(sql).bind(status, paymentIntentId).run()
   return result.meta.changes
 }
 
@@ -489,6 +500,26 @@ export async function getDonationBySession(
   return db
     .prepare('SELECT * FROM donations WHERE stripe_session_id = ?')
     .bind(stripeSessionId)
+    .first<Donation>()
+}
+
+export async function getDonationByPaymentIntent(
+  db: D1Database,
+  paymentIntentId: string,
+): Promise<Donation | null> {
+  return db
+    .prepare('SELECT * FROM donations WHERE stripe_payment_intent_id = ? ORDER BY created_at DESC LIMIT 1')
+    .bind(paymentIntentId)
+    .first<Donation>()
+}
+
+export async function getDonationBySubId(
+  db: D1Database,
+  stripeSubId: string,
+): Promise<Donation | null> {
+  return db
+    .prepare('SELECT * FROM donations WHERE stripe_sub_id = ? ORDER BY created_at DESC LIMIT 1')
+    .bind(stripeSubId)
     .first<Donation>()
 }
 
@@ -755,6 +786,7 @@ export async function updateOrderStatus(
   orderId: string,
   patch: {
     status?: OrderStatus
+    allowDisputeUnlock?: boolean
     fulfillmentStatus?: FulfillmentStatus
     amountRefunded?: number
     currentPeriodEnd?: string | null
@@ -770,7 +802,11 @@ export async function updateOrderStatus(
   const values: unknown[] = []
 
   if (patch.status !== undefined) {
-    fields.push('status = ?')
+    if (!patch.allowDisputeUnlock && patch.status !== 'disputed') {
+      fields.push("status = CASE WHEN status = 'disputed' THEN 'disputed' ELSE ? END")
+    } else {
+      fields.push('status = ?')
+    }
     values.push(patch.status)
   }
   if (patch.fulfillmentStatus !== undefined) {
@@ -853,9 +889,13 @@ export async function markOrderEmailSent(
 export async function updateOrderStatusByPaymentIntent(
   db: D1Database,
   paymentIntentId: string,
-  patch: { status: OrderStatus; amountRefunded?: number },
+  patch: { status: OrderStatus; amountRefunded?: number; allowDisputeUnlock?: boolean },
 ): Promise<number> {
-  const fields: string[] = ['status = ?']
+  const fields: string[] = [
+    !patch.allowDisputeUnlock && patch.status !== 'disputed'
+      ? "status = CASE WHEN status = 'disputed' THEN 'disputed' ELSE ? END"
+      : 'status = ?',
+  ]
   const values: unknown[] = [patch.status]
 
   if (patch.amountRefunded !== undefined) {
@@ -874,6 +914,7 @@ export async function updateOrderStatusBySubId(
   stripeSubId: string,
   patch: {
     status?: OrderStatus
+    allowDisputeUnlock?: boolean
     currentPeriodEnd?: string | null
     cancelAtPeriodEnd?: 0 | 1
     planId?: string | null
@@ -885,7 +926,11 @@ export async function updateOrderStatusBySubId(
   const values: unknown[] = []
 
   if (patch.status !== undefined) {
-    fields.push('status = ?')
+    if (!patch.allowDisputeUnlock && patch.status !== 'disputed') {
+      fields.push("status = CASE WHEN status = 'disputed' THEN 'disputed' ELSE ? END")
+    } else {
+      fields.push('status = ?')
+    }
     values.push(patch.status)
   }
   if (patch.currentPeriodEnd !== undefined) {

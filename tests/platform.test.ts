@@ -93,6 +93,9 @@ function createHarness(options?: {
   const sentEmails: Array<{ from: string; to: string; subject: string; html: string }> = []
   const checkoutSessions = new Map<string, Record<string, unknown>>()
   const subscriptions = new Map<string, Record<string, unknown>>()
+  const paymentIntents = new Map<string, Record<string, unknown>>()
+  const charges = new Map<string, Record<string, unknown>>()
+  const invoices = new Map<string, Record<string, unknown>>()
   const createdSessions: Array<Record<string, unknown>> = []
   const createdPortals: Array<Record<string, unknown>> = []
   const createdStripeProducts: Array<Record<string, unknown>> = []
@@ -151,6 +154,27 @@ function createHarness(options?: {
         return found
       },
     },
+    paymentIntents: {
+      async retrieve(id: string) {
+        const found = paymentIntents.get(id)
+        if (!found) throw new Error(`PaymentIntent not found: ${id}`)
+        return found
+      },
+    },
+    charges: {
+      async retrieve(id: string) {
+        const found = charges.get(id)
+        if (!found) throw new Error(`Charge not found: ${id}`)
+        return found
+      },
+    },
+    invoices: {
+      async retrieve(id: string) {
+        const found = invoices.get(id)
+        if (!found) throw new Error(`Invoice not found: ${id}`)
+        return found
+      },
+    },
     billingPortal: {
       sessions: {
         async create(params: Record<string, unknown>) {
@@ -200,6 +224,9 @@ function createHarness(options?: {
     sentEmails,
     checkoutSessions,
     subscriptions,
+    paymentIntents,
+    charges,
+    invoices,
     createdSessions,
     createdPortals,
     createdStripeProducts,
@@ -375,6 +402,7 @@ describe('Stripe Billing Platform v2', () => {
       customer: 'cus_123',
       subscription: 'sub_123',
       payment_intent: 'pi_123',
+      line_items: { data: [{ price: { id: 'price_pro_m' }, quantity: 1 }] },
       metadata: { product_id: 'app-x', plan_code: 'pro-monthly', plan_id: 'app-x:pro-monthly', plan_name: 'Pro Monthly' },
     }
     h.checkoutSessions.set('cs_test_1', paidSession)
@@ -1704,7 +1732,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       amount_subtotal: 3800,
       amount_total: 3040,
       currency: 'usd',
-      line_items: { data: [{ quantity: 2 }] },
+      line_items: {
+        data: [{ price: { id: 'price_tier_1900', currency: 'usd' }, quantity: 2, amount_subtotal: 3800 }],
+      },
       metadata: {
         product_id: 'shopanything',
         plan_id: 'shopanything:tier-1900',
@@ -1805,8 +1835,12 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
     assert.equal(((await whDup.json()) as { duplicate?: boolean }).duplicate, true)
     assert.equal(deliveredRequests.length, 2)
 
-    // 4. Status endpoint returns digital payload without license key
-    const statusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status')
+    // 4. Status endpoint requires Bearer secret (or st token) and returns digital payload without license key
+    const unauthStatusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status')
+    assert.equal(unauthStatusRes.status, 401)
+    const statusRes = await h.req('/v1/checkout-sessions/cs_dig_1/status', {
+      headers: { Authorization: `Bearer ${secJson.secret}` },
+    })
     assert.equal(statusRes.status, 200)
     const statusJson = (await statusRes.json()) as Record<string, unknown>
     assert.equal(statusJson.status, 'ready')
@@ -1829,7 +1863,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       payment_intent: 'pi_dig_2',
       amount_subtotal: 1900,
       amount_total: 1900,
-      line_items: { data: [{ quantity: 1 }] },
+      line_items: {
+        data: [{ price: { id: 'price_tier_1900', currency: 'usd' }, quantity: 1, amount_subtotal: 1900 }],
+      },
     }
     h.checkoutSessions.set('cs_dig_2', paidSession2)
     h.setNextEvent({
@@ -1943,6 +1979,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       amount_subtotal: 1000,
       amount_total: 1000,
       currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_sub_pro', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
       metadata: {
         product_id: 'shopanything',
         plan_id: 'shopanything:pro-monthly',
@@ -1950,6 +1989,7 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
         plan_name: 'Pro Monthly',
       },
     }
+    h.checkoutSessions.set('cs_sub_dig_1', subSession)
     h.setNextEvent({ id: 'evt_sub_cs', type: 'checkout.session.completed', data: { object: subSession } })
     assert.equal(
       (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
@@ -2075,6 +2115,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
           amount_subtotal: 1000,
           amount_total: 1000,
           currency: 'usd',
+          line_items: {
+            data: [{ price: { id: 'price_pack_one', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+          },
           metadata: { product_id: 'shopanything', plan_id: 'shopanything:pack-one', plan_code: 'pack-one' },
         },
       },
@@ -2118,6 +2161,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
           amount_subtotal: 1000,
           amount_total: 1000,
           currency: 'usd',
+          line_items: {
+            data: [{ price: { id: 'price_pack_one', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+          },
           metadata: { product_id: 'shopanything', plan_id: 'shopanything:pack-one', plan_code: 'pack-one' },
         },
       },
@@ -2192,6 +2238,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       amount_subtotal: 1500,
       amount_total: 1500,
       currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_prod-a', currency: 'usd' }, quantity: 1, amount_subtotal: 1500 }],
+      },
       metadata: {
         product_id: 'prod-a',
         plan_id: 'prod-a:base',
@@ -2326,6 +2375,9 @@ describe('Phase H2: Stripe API & Lifecycle Integration', () => {
       amount_subtotal: 900,
       amount_total: 900,
       currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_dig_sub', currency: 'usd' }, quantity: 1, amount_subtotal: 900 }],
+      },
       metadata: {
         product_id: 'dig-shop',
         plan_id: 'dig-shop:vip-sub',
@@ -2396,6 +2448,18 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       }),
     })
     await h.req('/admin/api/products/dig-alpha/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    await h.req('/admin/api/products/dig-alpha/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'digital-once',
+        name: 'Once',
+        mode: 'payment',
+        stripe_price_id: 'price_dig_alpha',
+        unit_amount: 1000,
+        currency: 'usd',
+      }),
+    })
     await h.req('/admin/api/products', {
       method: 'POST',
       headers: adminHeaders,
@@ -2407,6 +2471,18 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       }),
     })
     await h.req('/admin/api/products/dig-beta/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    await h.req('/admin/api/products/dig-beta/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'digital-once',
+        name: 'Once',
+        mode: 'payment',
+        stripe_price_id: 'price_dig_beta',
+        unit_amount: 2000,
+        currency: 'usd',
+      }),
+    })
 
     // Trigger failed delivery for dig-alpha (503 mock)
     h.checkoutSessions.set('cs_ful_a', {
@@ -2418,6 +2494,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       amount_subtotal: 1000,
       amount_total: 1000,
       currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_dig_alpha', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
       metadata: { product_id: 'dig-alpha', plan_code: 'digital-once', plan_name: 'Once', external_item_id: 'item-a' },
     })
     h.setNextEvent({ id: 'evt_ful_a', type: 'checkout.session.completed', data: { object: h.checkoutSessions.get('cs_ful_a') } })
@@ -2435,6 +2514,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       amount_subtotal: 2000,
       amount_total: 2000,
       currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_dig_beta', currency: 'usd' }, quantity: 1, amount_subtotal: 2000 }],
+      },
       metadata: { product_id: 'dig-beta', plan_code: 'digital-once', plan_name: 'Once', external_item_id: 'item-b' },
     })
     h.setNextEvent({ id: 'evt_ful_b', type: 'checkout.session.completed', data: { object: h.checkoutSessions.get('cs_ful_b') } })
@@ -2762,7 +2844,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       amount_subtotal: 5000,
       amount_total: 5000,
       currency: 'usd',
-      line_items: { data: [{ quantity: 500 }] },
+      line_items: {
+        data: [{ price: { id: 'price_auto_1', currency: 'usd' }, quantity: 500, amount_subtotal: 5000 }],
+      },
       metadata: {
         product_id: 'singbox-wallet',
         plan_code: 'topup-unit-10',
@@ -2796,7 +2880,9 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
       amount_subtotal: 990,
       amount_total: 990,
       currency: 'usd',
-      line_items: { data: [{ quantity: 1 }] },
+      line_items: {
+        data: [{ price: { id: 'price_auto_6', currency: 'usd' }, quantity: 1, amount_subtotal: 990 }],
+      },
       metadata: {
         product_id: 'shopanything',
         plan_code: 'digital-once',
@@ -2816,5 +2902,684 @@ describe('Phase H3: Admin Console UI & Fulfillments List', () => {
     assert.ok(adminHtml.includes('editPlanPublic'))
     assert.ok(adminHtml.includes('cpIsPublic'))
     assert.ok(adminHtml.includes('apiOnlyPlansBanner'))
+  })
+})
+
+describe('Phase 1 Security Fixes', () => {
+  const p1MasterKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  const adminHeaders = { 'X-Admin-Secret': 'super-admin-secret', 'Content-Type': 'application/json' }
+
+  it('P0-1: enforces Bearer or 15-min HMAC st token on /status and blocks cross-product /success (404)', async () => {
+    let currentTime = new Date('2026-07-01T10:00:00.000Z')
+    const h = createHarness({
+      masterKey: p1MasterKey,
+      now: () => currentTime,
+    })
+
+    for (const [id, pub] of [
+      ['prod-pub', 1],
+      ['prod-api', 0],
+    ] as const) {
+      await h.req('/admin/api/products', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id,
+          name: `Product ${id}`,
+          kind: 'license',
+          key_prefix: id === 'prod-pub' ? 'PUB' : 'API',
+          public_checkout: 1,
+        }),
+      })
+      await h.req(`/admin/api/products/${id}/fulfillment-secret`, { method: 'POST', headers: adminHeaders })
+      if (pub === 0) {
+        await h.req(`/admin/api/products/${id}`, {
+          method: 'PATCH',
+          headers: adminHeaders,
+          body: JSON.stringify({ public_checkout: 0 }),
+        })
+      }
+      await h.req(`/admin/api/products/${id}/plans`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: 'base',
+          name: 'Base',
+          mode: 'payment',
+          stripe_price_id: `price_${id}`,
+          unit_amount: 1000,
+          currency: 'usd',
+        }),
+      })
+    }
+
+    const secPub = (
+      (await (
+        await h.req('/admin/api/products/prod-pub/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+      ).json()) as { secret: string }
+    ).secret
+    const secApi = (
+      (await (
+        await h.req('/admin/api/products/prod-api/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+      ).json()) as { secret: string }
+    ).secret
+
+    // Unpaid session initially -> /p/prod-pub/success renders pendingPage with ?st=<exp>.<sig>
+    h.checkoutSessions.set('cs_p01_pub', {
+      id: 'cs_p01_pub',
+      mode: 'payment',
+      payment_status: 'unpaid',
+      customer_details: { email: 'buyer@example.com' },
+      payment_intent: 'pi_p01_pub',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_prod-pub', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'prod-pub', plan_code: 'base' },
+    })
+
+    // Unauthenticated /status -> 401
+    assert.equal((await h.req('/v1/checkout-sessions/cs_p01_pub/status')).status, 401)
+    // Forged Bearer or wrong product's Bearer -> 401
+    assert.equal(
+      (
+        await h.req('/v1/checkout-sessions/cs_p01_pub/status', {
+          headers: { Authorization: 'Bearer forged_secret' },
+        })
+      ).status,
+      401,
+    )
+    assert.equal(
+      (
+        await h.req('/v1/checkout-sessions/cs_p01_pub/status', {
+          headers: { Authorization: `Bearer ${secApi}` },
+        })
+      ).status,
+      401,
+    )
+    // Forged st token -> 401
+    assert.equal(
+      (
+        await h.req(
+          `/v1/checkout-sessions/cs_p01_pub/status?st=9999999999.${'0'.repeat(64)}`,
+        )
+      ).status,
+      401,
+    )
+
+    // Cross-product /p/prod-api/success?session_id=cs_p01_pub -> 404 (pre-fulfillment)
+    assert.equal((await h.req('/p/prod-api/success?session_id=cs_p01_pub')).status, 404)
+
+    // Legit /p/prod-pub/success renders pendingPage with signed statusEndpoint
+    const pendingRes = await h.req('/p/prod-pub/success?session_id=cs_p01_pub')
+    assert.equal(pendingRes.status, 200)
+    const pendingHtml = await pendingRes.text()
+    const stMatch = pendingHtml.match(/\/v1\/checkout-sessions\/cs_p01_pub\/status\?st=([0-9]+\.[0-9a-f]+)/)
+    assert.ok(stMatch, 'expected st token in pendingPage polling URL')
+    const stEndpoint = stMatch![0]
+    const stToken = stMatch![1]!
+
+    // Poll while unpaid with valid st -> 200 { status: 'pending' }
+    const pollPending = await h.req(stEndpoint)
+    assert.equal(pollPending.status, 200)
+    assert.equal(((await pollPending.json()) as { status: string }).status, 'pending')
+
+    // Now session is paid -> poll with valid st fulfills & returns ready
+    h.checkoutSessions.get('cs_p01_pub')!.payment_status = 'paid'
+    const pollReady = await h.req(stEndpoint)
+    assert.equal(pollReady.status, 200)
+    const readyJson = (await pollReady.json()) as { status: string; productId: string; licenseKey: string }
+    assert.equal(readyJson.status, 'ready')
+    assert.equal(readyJson.productId, 'prod-pub')
+    assert.ok(readyJson.licenseKey.startsWith('PUB-'))
+
+    // Same st token against another session -> 401
+    h.checkoutSessions.set('cs_p01_api', {
+      id: 'cs_p01_api',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'api@example.com' },
+      payment_intent: 'pi_p01_api',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_prod-api', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'prod-api', plan_code: 'base' },
+    })
+    assert.equal(
+      (await h.req(`/v1/checkout-sessions/cs_p01_api/status?st=${encodeURIComponent(stToken)}`)).status,
+      401,
+    )
+
+    // Cross-product /p/prod-api/success?session_id=cs_p01_pub -> 404 (post-fulfillment DB check)
+    assert.equal((await h.req('/p/prod-api/success?session_id=cs_p01_pub')).status, 404)
+    // Cross-product /p/prod-pub/success?session_id=cs_p01_api (api_only product session) -> 404
+    assert.equal((await h.req('/p/prod-pub/success?session_id=cs_p01_api')).status, 404)
+    // Ensure cs_p01_api was NOT fulfilled by cross-product /success probe
+    assert.equal(await getOrderBySession(h.env.DB, 'cs_p01_api'), null)
+
+    // Bearer for prod-pub works on cs_p01_pub, Bearer for prod-api works on cs_p01_api
+    assert.equal(
+      (
+        await h.req('/v1/checkout-sessions/cs_p01_pub/status', {
+          headers: { Authorization: `Bearer ${secPub}` },
+        })
+      ).status,
+      200,
+    )
+    assert.equal(
+      (
+        await h.req('/v1/checkout-sessions/cs_p01_api/status', {
+          headers: { Authorization: `Bearer ${secApi}` },
+        })
+      ).status,
+      200,
+    )
+
+    // Expired st token (> 15 min) -> 401
+    currentTime = new Date('2026-07-01T10:16:00.000Z')
+    assert.equal((await h.req(stEndpoint)).status, 401)
+  })
+
+  it('P0-2: resolves subscription renewal refunds/disputes via PI->Invoice->Sub, locks disputed state, and handles dispute.closed', async () => {
+    const deliveredEvents: Array<{ event: string; order: { id: string; status: string } }> = []
+    const h = createHarness({
+      masterKey: p1MasterKey,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          event: string
+          order: { id: string; status: string }
+        }
+        deliveredEvents.push(body)
+        return new Response('ok', { status: 200 })
+      },
+    })
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'sub-sec',
+        name: 'Sub Security',
+        kind: 'license',
+        key_prefix: 'SUBS',
+        send_buyer_email: 0,
+        fulfillment_webhook_url: 'https://subsec.example.com/webhook',
+      }),
+    })
+    await h.req('/admin/api/products/sub-sec/fulfillment-secret', { method: 'POST', headers: adminHeaders })
+    await h.req('/admin/api/products/sub-sec/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'monthly',
+        name: 'Monthly',
+        mode: 'subscription',
+        stripe_price_id: 'price_sub_sec',
+        unit_amount: 1000,
+        currency: 'usd',
+        billing_interval: 'month',
+      }),
+    })
+
+    const futureUnix = Math.floor(Date.now() / 1000) + 30 * 86400
+    // Sub 1: renewal refund
+    h.subscriptions.set('sub_ren_1', {
+      id: 'sub_ren_1',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: futureUnix, price: { id: 'price_sub_sec' } }] },
+    })
+    h.setNextEvent({
+      id: 'evt_sub1_cs',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_sub1',
+          mode: 'subscription',
+          payment_status: 'paid',
+          customer_details: { email: 'sub1@example.com' },
+          customer: 'cus_sub1',
+          subscription: 'sub_ren_1',
+          payment_intent: 'pi_sub1_init',
+          amount_subtotal: 1000,
+          amount_total: 1000,
+          currency: 'usd',
+          line_items: {
+            data: [{ price: { id: 'price_sub_sec', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+          },
+          metadata: { product_id: 'sub-sec', plan_code: 'monthly' },
+        },
+      },
+    })
+    assert.equal(
+      (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
+      200,
+    )
+
+    // Renewal charge pi_sub1_renew2 -> invoice in_sub1_renew2 -> sub_ren_1
+    h.paymentIntents.set('pi_sub1_renew2', { id: 'pi_sub1_renew2', invoice: 'in_sub1_renew2' })
+    h.invoices.set('in_sub1_renew2', { id: 'in_sub1_renew2', subscription: 'sub_ren_1' })
+    h.setNextEvent({
+      id: 'evt_sub1_renew_refund',
+      type: 'charge.refunded',
+      data: {
+        object: {
+          id: 'ch_sub1_renew2',
+          refunded: true,
+          amount: 1000,
+          amount_refunded: 1000,
+          payment_intent: 'pi_sub1_renew2',
+        },
+      },
+    })
+    assert.equal(
+      (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
+      200,
+    )
+    const ord1 = await getOrderBySubId(h.env.DB, 'sub_ren_1')
+    assert.equal(ord1?.status, 'refunded')
+    const lic1 = await h.req('/admin/api/licenses?productId=sub-sec', { headers: adminHeaders })
+    const lic1Json = (await lic1.json()) as { licenses: Array<{ key: string; status: string }> }
+    assert.equal(lic1Json.licenses[0]?.status, 'refunded')
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.refunded')
+
+    // Sub 2: renewal dispute + terminal lock against late partial/full refund + dispute.closed lost & won
+    h.subscriptions.set('sub_disp_2', {
+      id: 'sub_disp_2',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: futureUnix, price: { id: 'price_sub_sec' } }] },
+    })
+    h.setNextEvent({
+      id: 'evt_sub2_cs',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_sub2',
+          mode: 'subscription',
+          payment_status: 'paid',
+          customer_details: { email: 'sub2@example.com' },
+          customer: 'cus_sub2',
+          subscription: 'sub_disp_2',
+          payment_intent: 'pi_sub2_init',
+          amount_subtotal: 1000,
+          amount_total: 1000,
+          currency: 'usd',
+          line_items: {
+            data: [{ price: { id: 'price_sub_sec', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+          },
+          metadata: { product_id: 'sub-sec', plan_code: 'monthly' },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+
+    h.paymentIntents.set('pi_sub2_renew2', { id: 'pi_sub2_renew2', invoice: 'in_sub2_renew2' })
+    h.invoices.set('in_sub2_renew2', {
+      id: 'in_sub2_renew2',
+      parent: { subscription_details: { subscription: 'sub_disp_2' } },
+    })
+
+    // Dispute created on renewal PI
+    h.setNextEvent({
+      id: 'evt_sub2_disp_created',
+      type: 'charge.dispute.created',
+      data: { object: { id: 'dp_sub2', payment_intent: 'pi_sub2_renew2', charge: 'ch_sub2_renew2' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+
+    let ord2 = await getOrderBySubId(h.env.DB, 'sub_disp_2')
+    assert.equal(ord2?.status, 'disputed')
+    assert.equal(deliveredEvents.at(-1)?.event, 'order.disputed')
+    const sub2Lic = (
+      (await (await h.req('/admin/api/licenses?productId=sub-sec', { headers: adminHeaders })).json()) as {
+        licenses: Array<{ key: string; status: string; stripe_sub_id: string }>
+      }
+    ).licenses.find((l) => l.stripe_sub_id === 'sub_disp_2')!
+    assert.equal(sub2Lic.status, 'revoked')
+
+    // Late partial refund & late full refund MUST NOT downgrade disputed status
+    const eventsBeforeLateRefund = deliveredEvents.length
+    h.setNextEvent({
+      id: 'evt_sub2_late_partial_refund',
+      type: 'charge.refunded',
+      data: {
+        object: {
+          id: 'ch_sub2_renew2',
+          refunded: false,
+          amount: 1000,
+          amount_refunded: 400,
+          payment_intent: 'pi_sub2_renew2',
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    ord2 = await getOrderBySubId(h.env.DB, 'sub_disp_2')
+    assert.equal(ord2?.status, 'disputed')
+    assert.equal(deliveredEvents.length, eventsBeforeLateRefund)
+
+    // Dispute closed lost -> stays disputed & revoked
+    h.setNextEvent({
+      id: 'evt_sub2_disp_lost',
+      type: 'charge.dispute.closed',
+      data: { object: { id: 'dp_sub2', status: 'lost', payment_intent: 'pi_sub2_renew2' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    ord2 = await getOrderBySubId(h.env.DB, 'sub_disp_2')
+    assert.equal(ord2?.status, 'disputed')
+
+    // Sub 3: dispute won (with zero refund) restores active/paid
+    h.subscriptions.set('sub_won_3', {
+      id: 'sub_won_3',
+      status: 'active',
+      cancel_at_period_end: false,
+      items: { data: [{ current_period_end: futureUnix, price: { id: 'price_sub_sec' } }] },
+    })
+    h.setNextEvent({
+      id: 'evt_sub3_cs',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_sub3',
+          mode: 'subscription',
+          payment_status: 'paid',
+          customer_details: { email: 'sub3@example.com' },
+          customer: 'cus_sub3',
+          subscription: 'sub_won_3',
+          payment_intent: 'pi_sub3_init',
+          amount_subtotal: 1000,
+          amount_total: 1000,
+          currency: 'usd',
+          line_items: {
+            data: [{ price: { id: 'price_sub_sec', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+          },
+          metadata: { product_id: 'sub-sec', plan_code: 'monthly' },
+        },
+      },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+
+    h.setNextEvent({
+      id: 'evt_sub3_disp_created',
+      type: 'charge.dispute.created',
+      data: { object: { id: 'dp_sub3', payment_intent: 'pi_sub3_init' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal((await getOrderBySubId(h.env.DB, 'sub_won_3'))?.status, 'disputed')
+
+    h.setNextEvent({
+      id: 'evt_sub3_disp_won',
+      type: 'charge.dispute.closed',
+      data: { object: { id: 'dp_sub3', status: 'won', payment_intent: 'pi_sub3_init' } },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal((await getOrderBySubId(h.env.DB, 'sub_won_3'))?.status, 'paid')
+    const sub3Lic = (
+      (await (await h.req('/admin/api/licenses?productId=sub-sec', { headers: adminHeaders })).json()) as {
+        licenses: Array<{ key: string; status: string; stripe_sub_id: string }>
+      }
+    ).licenses.find((l) => l.stripe_sub_id === 'sub_won_3')!
+    assert.equal(sub3Lic.status, 'active')
+    assert.equal(deliveredEvents.at(-1)?.event, 'subscription.updated')
+  })
+
+  it('P1-1: expands line_items and rejects price/currency/quantity/amount mismatches', async () => {
+    const h = createHarness({ masterKey: p1MasterKey })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: 'li-prod', name: 'LineItem Prod', kind: 'digital', send_buyer_email: 0 }),
+    })
+    await h.req('/admin/api/products/li-prod/plans', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        code: 'pro',
+        name: 'Pro',
+        mode: 'payment',
+        stripe_price_id: 'price_expected_1000',
+        unit_amount: 1000,
+        currency: 'usd',
+      }),
+    })
+
+    // 1. Webhook event omits line_items, expand via checkout.sessions.retrieve succeeds
+    h.checkoutSessions.set('cs_li_expand_ok', {
+      id: 'cs_li_expand_ok',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'ok@example.com' },
+      payment_intent: 'pi_ok',
+      amount_subtotal: 2000,
+      amount_total: 2000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_expected_1000', currency: 'usd' }, quantity: 2, amount_subtotal: 2000 }],
+      },
+      metadata: { product_id: 'li-prod', plan_code: 'pro', quantity: '2' },
+    })
+    h.setNextEvent({
+      id: 'evt_li_ok',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_li_expand_ok',
+          mode: 'payment',
+          payment_status: 'paid',
+          customer_details: { email: 'ok@example.com' },
+          payment_intent: 'pi_ok',
+          amount_subtotal: 2000,
+          amount_total: 2000,
+          currency: 'usd',
+          metadata: { product_id: 'li-prod', plan_code: 'pro', quantity: '2' },
+        },
+      },
+    })
+    assert.equal(
+      (await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })).status,
+      200,
+    )
+    const okOrder = await getOrderBySession(h.env.DB, 'cs_li_expand_ok')
+    assert.equal(okOrder?.quantity, 2)
+
+    // 2. Price mismatch -> rejected
+    h.checkoutSessions.set('cs_li_bad_price', {
+      id: 'cs_li_bad_price',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'bad@example.com' },
+      payment_intent: 'pi_bad_price',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_wrong_100', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'li-prod', plan_code: 'pro' },
+    })
+    h.setNextEvent({
+      id: 'evt_bad_price',
+      type: 'checkout.session.completed',
+      data: { object: h.checkoutSessions.get('cs_li_bad_price') },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(await getOrderBySession(h.env.DB, 'cs_li_bad_price'), null)
+
+    // 3. Currency mismatch -> rejected
+    h.checkoutSessions.set('cs_li_bad_cur', {
+      id: 'cs_li_bad_cur',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'bad@example.com' },
+      payment_intent: 'pi_bad_cur',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'jpy',
+      line_items: {
+        data: [{ price: { id: 'price_expected_1000', currency: 'jpy' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'li-prod', plan_code: 'pro' },
+    })
+    h.setNextEvent({
+      id: 'evt_bad_cur',
+      type: 'checkout.session.completed',
+      data: { object: h.checkoutSessions.get('cs_li_bad_cur') },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(await getOrderBySession(h.env.DB, 'cs_li_bad_cur'), null)
+
+    // 4. Tampered metadata.quantity vs line_items.quantity -> rejected
+    h.checkoutSessions.set('cs_li_bad_qty', {
+      id: 'cs_li_bad_qty',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'bad@example.com' },
+      payment_intent: 'pi_bad_qty',
+      amount_subtotal: 1000,
+      amount_total: 1000,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_expected_1000', currency: 'usd' }, quantity: 1, amount_subtotal: 1000 }],
+      },
+      metadata: { product_id: 'li-prod', plan_code: 'pro', quantity: '99' },
+    })
+    h.setNextEvent({
+      id: 'evt_bad_qty',
+      type: 'checkout.session.completed',
+      data: { object: h.checkoutSessions.get('cs_li_bad_qty') },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(await getOrderBySession(h.env.DB, 'cs_li_bad_qty'), null)
+
+    // 5. Amount mismatch -> rejected
+    h.checkoutSessions.set('cs_li_bad_amt', {
+      id: 'cs_li_bad_amt',
+      mode: 'payment',
+      payment_status: 'paid',
+      customer_details: { email: 'bad@example.com' },
+      payment_intent: 'pi_bad_amt',
+      amount_subtotal: 500,
+      amount_total: 500,
+      currency: 'usd',
+      line_items: {
+        data: [{ price: { id: 'price_expected_1000', currency: 'usd' }, quantity: 1, amount_subtotal: 500 }],
+      },
+      metadata: { product_id: 'li-prod', plan_code: 'pro' },
+    })
+    h.setNextEvent({
+      id: 'evt_bad_amt',
+      type: 'checkout.session.completed',
+      data: { object: h.checkoutSessions.get('cs_li_bad_amt') },
+    })
+    await h.req('/webhook', { method: 'POST', headers: { 'stripe-signature': 'valid_sig' }, body: '{}' })
+    assert.equal(await getOrderBySession(h.env.DB, 'cs_li_bad_amt'), null)
+  })
+
+  it('P1-2: blocks CORS cross-product bypass, defaults OPTIONS to deny, and blocks wildcard * on sensitive endpoints', async () => {
+    const h = createHarness({ masterKey: p1MasterKey })
+
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'cors-a',
+        name: 'CORS A',
+        kind: 'license',
+        allowed_origins: 'https://a.example.com',
+      }),
+    })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'cors-b',
+        name: 'CORS B',
+        kind: 'license',
+        allowed_origins: 'https://b.example.com',
+      }),
+    })
+    await h.req('/admin/api/products', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'cors-wild',
+        name: 'CORS Wild',
+        kind: 'license',
+        allowed_origins: '*',
+      }),
+    })
+
+    // 1. OPTIONS without productId -> default deny (no Access-Control-Allow-Origin)
+    const optNoProd = await h.req('/v1/checkout-sessions', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://a.example.com' },
+    })
+    assert.equal(optNoProd.status, 204)
+    assert.equal(optNoProd.headers.get('access-control-allow-origin'), null)
+
+    // 2. OPTIONS with conflicting query & header productId -> denied
+    const optConflict = await h.req('/v1/checkout-sessions?productId=cors-a', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://a.example.com', 'X-Product-Id': 'cors-b' },
+    })
+    assert.equal(optConflict.status, 204)
+    assert.equal(optConflict.headers.get('access-control-allow-origin'), null)
+
+    // 3. POST /v1/checkout-sessions?productId=cors-a with body.productId=cors-b -> rejected 400 + no CORS header
+    const postMismatch = await h.req('/v1/checkout-sessions?productId=cors-a', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://a.example.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ productId: 'cors-b', planCode: 'base' }),
+    })
+    assert.equal(postMismatch.status, 400)
+    assert.equal(((await postMismatch.json()) as { code: string }).code, 'PRODUCT_ID_MISMATCH')
+    assert.equal(postMismatch.headers.get('access-control-allow-origin'), null)
+
+    // 4. POST /v1/licenses/verify with X-Product-Id: cors-a and body.productId: cors-b -> rejected 400 + no CORS
+    const verifyMismatch = await h.req('/v1/licenses/verify', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://a.example.com',
+        'X-Product-Id': 'cors-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ productId: 'cors-b', licenseKey: 'FAKE-KEY' }),
+    })
+    assert.equal(verifyMismatch.status, 400)
+    assert.equal(verifyMismatch.headers.get('access-control-allow-origin'), null)
+
+    // 5. Wildcard '*' works on public catalog, but NOT reflected on sensitive endpoints or their OPTIONS
+    const wildCatalog = await h.req('/v1/products/cors-wild', {
+      headers: { Origin: 'https://evil.example.org' },
+    })
+    assert.equal(wildCatalog.status, 200)
+    assert.equal(wildCatalog.headers.get('access-control-allow-origin'), 'https://evil.example.org')
+
+    const wildVerify = await h.req('/v1/licenses/verify', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example.org', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'cors-wild', licenseKey: 'FAKE-KEY' }),
+    })
+    assert.equal(wildVerify.headers.get('access-control-allow-origin'), null)
+
+    const wildPortalOpt = await h.req('/v1/portal?productId=cors-wild', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example.org' },
+    })
+    assert.equal(wildPortalOpt.headers.get('access-control-allow-origin'), null)
+
+    const statusCorsProbe = await h.req('/v1/checkout-sessions/cs_any/status?productId=cors-wild', {
+      headers: { Origin: 'https://evil.example.org' },
+    })
+    assert.equal(statusCorsProbe.status, 401)
+    assert.equal(statusCorsProbe.headers.get('access-control-allow-origin'), null)
   })
 })

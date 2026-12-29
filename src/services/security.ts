@@ -1,5 +1,5 @@
 import type { Context } from 'hono'
-import type { AppEnv } from '../types.ts'
+import type { AppEnv, Bindings } from '../types.ts'
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/
 const FORBIDDEN_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:', 'file:'])
@@ -71,10 +71,14 @@ export function parseAllowedOrigins(raw?: string | null): string[] {
   )
 }
 
-export function isOriginAllowed(origin: string, allowed: string[]): boolean {
+export function isOriginAllowed(
+  origin: string,
+  allowed: string[],
+  options?: { allowWildcard?: boolean },
+): boolean {
   if (!origin) return false
   if (allowed.length === 0) return false
-  if (allowed.includes('*')) return true
+  if (allowed.includes('*')) return options?.allowWildcard !== false
   const normalized = origin.trim().replace(/\/+$/, '')
   return allowed.includes(normalized)
 }
@@ -475,4 +479,65 @@ export function verifyBearerSecret(
   const provided = match[1]!.trim()
   if (!provided) return false
   return timingSafeEqual(provided, expectedSecret)
+}
+
+export const STATUS_TOKEN_TTL_SECONDS = 15 * 60
+
+async function deriveStatusTokenKey(
+  env: Pick<Bindings, 'FULFILLMENT_MASTER_KEY' | 'ADMIN_SECRET'>,
+): Promise<CryptoKey> {
+  const baseSecret = env.FULFILLMENT_MASTER_KEY?.trim() || env.ADMIN_SECRET?.trim()
+  if (!baseSecret) {
+    throw new Error('Status token signing secret is not configured')
+  }
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`status-token-v1:${baseSecret}`),
+  )
+  return crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'sign',
+  ])
+}
+
+export async function signStatusToken(
+  env: Pick<Bindings, 'FULFILLMENT_MASTER_KEY' | 'ADMIN_SECRET'>,
+  sessionId: string,
+  productId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = STATUS_TOKEN_TTL_SECONDS,
+): Promise<string> {
+  const exp = Math.floor(nowSec) + Math.max(1, Math.floor(ttlSec))
+  const key = await deriveStatusTokenKey(env)
+  const payload = `${exp}:${encodeURIComponent(productId)}:${encodeURIComponent(sessionId)}`
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload))
+  return `${exp}.${bytesToHex(new Uint8Array(sigBuf))}`
+}
+
+export function parseStatusTokenMeta(
+  token: string | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): { exp: number; sig: string } | null {
+  if (!token) return null
+  const match = token.trim().match(/^(\d+)\.([0-9a-f]{64})$/i)
+  if (!match) return null
+  const exp = Number(match[1])
+  if (!Number.isSafeInteger(exp) || exp < Math.floor(nowSec)) return null
+  return { exp, sig: match[2]!.toLowerCase() }
+}
+
+export async function verifyStatusToken(
+  env: Pick<Bindings, 'FULFILLMENT_MASTER_KEY' | 'ADMIN_SECRET'>,
+  token: string | null | undefined,
+  sessionId: string,
+  productId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  if (!sessionId || !productId) return false
+  const meta = parseStatusTokenMeta(token, nowSec)
+  if (!meta) return false
+  const key = await deriveStatusTokenKey(env)
+  const payload = `${meta.exp}:${encodeURIComponent(productId)}:${encodeURIComponent(sessionId)}`
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload))
+  const expectedSig = bytesToHex(new Uint8Array(sigBuf))
+  return timingSafeEqual(meta.sig, expectedSig)
 }

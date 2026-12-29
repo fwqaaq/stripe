@@ -5,6 +5,7 @@ import {
   getLicenseBySession,
   getPlanByCode,
   getPlanById,
+  getPlanByStripePriceId,
   getProduct,
   insertDonation,
   insertLicense,
@@ -189,21 +190,6 @@ const PLATFORM_METADATA_KEYS = new Set([
   'quantity',
 ])
 
-function extractSessionQuantity(session: Stripe.Checkout.Session): number {
-  const lineQty = session.line_items?.data?.[0]?.quantity
-  if (typeof lineQty === 'number' && Number.isInteger(lineQty) && lineQty > 0) {
-    return lineQty
-  }
-  const metaQty = session.metadata?.quantity
-  if (metaQty) {
-    const parsed = Number(metaQty)
-    if (Number.isInteger(parsed) && parsed > 0) {
-      return parsed
-    }
-  }
-  return 1
-}
-
 function extractCustomMetadata(metadata: Stripe.Metadata | null | undefined): Record<string, string> {
   if (!metadata) return {}
   const custom: Record<string, string> = {}
@@ -316,33 +302,215 @@ export async function fulfillCheckoutSession(
   const product = await getProduct(env.DB, productId)
   if (!product) return { status: 'ignored' }
 
-  let plan: Plan | null = null
-  if (session.metadata?.plan_id) {
-    plan = await getPlanById(env.DB, session.metadata.plan_id)
-  }
-  if (!plan && session.metadata?.plan_code) {
-    plan = await getPlanByCode(env.DB, product.id, session.metadata.plan_code)
+  let resolvedSession = session
+  const existingItems = resolvedSession.line_items?.data
+  const hasExpandedLineItem =
+    Array.isArray(existingItems) &&
+    existingItems.length > 0 &&
+    Boolean(stripeObjectId(existingItems[0]?.price))
+  if (!hasExpandedLineItem && stripe?.checkout?.sessions?.retrieve) {
+    try {
+      const retrieved = await stripe.checkout.sessions.retrieve(session.id, {
+        expand: ['line_items', 'line_items.data.price'],
+      })
+      if (retrieved?.line_items?.data?.length) {
+        resolvedSession = retrieved
+      }
+    } catch (err) {
+      console.error('[fulfillCheckoutSession] failed to expand line_items', {
+        sessionId: session.id,
+        productId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
   }
 
-  const planCode = plan?.code ?? session.metadata?.plan_code ?? 'default'
-  const planName = plan?.name ?? session.metadata?.plan_name ?? planCode
-  const mode = resolveCheckoutMode(session)
-  const paymentIntentId = stripeObjectId(session.payment_intent)
-  const customerId = stripeObjectId(session.customer)
-  const subId = stripeObjectId(session.subscription)
-  const entitlements = parseEntitlements(plan?.entitlements)
-  const quantity = extractSessionQuantity(session)
+  const lineItems = resolvedSession.line_items?.data
+  if (!Array.isArray(lineItems) || lineItems.length !== 1) {
+    console.error('[fulfillCheckoutSession] rejected: missing or invalid line_items count', {
+      sessionId: session.id,
+      productId,
+      count: lineItems?.length ?? 0,
+    })
+    return { status: 'ignored' }
+  }
+
+  const lineItem = lineItems[0]!
+  const linePriceId = stripeObjectId(lineItem.price)
+  if (!linePriceId) {
+    console.error('[fulfillCheckoutSession] rejected: line_item missing price.id', {
+      sessionId: session.id,
+      productId,
+    })
+    return { status: 'ignored' }
+  }
+
+  const lineQty = lineItem.quantity
+  if (typeof lineQty !== 'number' || !Number.isInteger(lineQty) || lineQty < 1) {
+    console.error('[fulfillCheckoutSession] rejected: invalid line_item quantity', {
+      sessionId: session.id,
+      productId,
+      quantity: lineQty,
+    })
+    return { status: 'ignored' }
+  }
+
+  if (
+    resolvedSession.metadata?.quantity !== undefined &&
+    String(resolvedSession.metadata.quantity).trim() !== ''
+  ) {
+    const metaQty = Number(resolvedSession.metadata.quantity)
+    if (!Number.isInteger(metaQty) || metaQty !== lineQty) {
+      console.error('[fulfillCheckoutSession] rejected: metadata.quantity mismatch', {
+        sessionId: session.id,
+        productId,
+        metaQty: resolvedSession.metadata.quantity,
+        lineQty,
+      })
+      return { status: 'ignored' }
+    }
+  }
+
+  let plan: Plan | null = null
+  if (resolvedSession.metadata?.plan_id) {
+    plan = await getPlanById(env.DB, resolvedSession.metadata.plan_id)
+  }
+  if (!plan && resolvedSession.metadata?.plan_code) {
+    plan = await getPlanByCode(env.DB, product.id, resolvedSession.metadata.plan_code)
+  }
+  if (!plan) {
+    plan = await getPlanByStripePriceId(env.DB, product.id, linePriceId)
+  }
+  if (!plan || plan.product_id !== product.id) {
+    console.error('[fulfillCheckoutSession] rejected: plan not found for product', {
+      sessionId: session.id,
+      productId,
+      linePriceId,
+    })
+    return { status: 'ignored' }
+  }
+
+  if (linePriceId !== plan.stripe_price_id) {
+    console.error('[fulfillCheckoutSession] rejected: line_item price.id mismatch', {
+      sessionId: session.id,
+      productId,
+      planCode: plan.code,
+      expectedPriceId: plan.stripe_price_id,
+      actualPriceId: linePriceId,
+    })
+    return { status: 'ignored' }
+  }
+
+  const planCurrency = normalizeCurrency(plan.currency)
+  const sessionCurrency = normalizeCurrency(resolvedSession.currency)
+  const priceObj =
+    typeof lineItem.price === 'object' && lineItem.price
+      ? (lineItem.price as { currency?: string | null })
+      : null
+  const lineCurrency = normalizeCurrency(
+    priceObj?.currency ?? (lineItem as { currency?: string | null }).currency,
+  )
+  if (planCurrency) {
+    if (!sessionCurrency || sessionCurrency !== planCurrency) {
+      console.error('[fulfillCheckoutSession] rejected: session currency mismatch', {
+        sessionId: session.id,
+        productId,
+        planCode: plan.code,
+        expectedCurrency: planCurrency,
+        actualCurrency: sessionCurrency,
+      })
+      return { status: 'ignored' }
+    }
+    if (lineCurrency && lineCurrency !== planCurrency) {
+      console.error('[fulfillCheckoutSession] rejected: line_item currency mismatch', {
+        sessionId: session.id,
+        productId,
+        planCode: plan.code,
+        expectedCurrency: planCurrency,
+        actualCurrency: lineCurrency,
+      })
+      return { status: 'ignored' }
+    }
+  }
+
+  if (plan.unit_amount !== null && plan.unit_amount !== undefined) {
+    const expectedSubtotal = plan.unit_amount * lineQty
+    const lineSubtotal = typeof lineItem.amount_subtotal === 'number' ? lineItem.amount_subtotal : null
+    const sessionSubtotal =
+      typeof resolvedSession.amount_subtotal === 'number' ? resolvedSession.amount_subtotal : null
+    const sessionTotal =
+      typeof resolvedSession.amount_total === 'number' ? resolvedSession.amount_total : null
+
+    if (lineSubtotal !== null && lineSubtotal !== expectedSubtotal) {
+      console.error('[fulfillCheckoutSession] rejected: line_item amount_subtotal mismatch', {
+        sessionId: session.id,
+        productId,
+        planCode: plan.code,
+        expectedSubtotal,
+        lineSubtotal,
+      })
+      return { status: 'ignored' }
+    }
+    if (sessionSubtotal !== null && sessionSubtotal !== expectedSubtotal) {
+      console.error('[fulfillCheckoutSession] rejected: session amount_subtotal mismatch', {
+        sessionId: session.id,
+        productId,
+        planCode: plan.code,
+        expectedSubtotal,
+        sessionSubtotal,
+      })
+      return { status: 'ignored' }
+    }
+    if (sessionTotal !== null) {
+      if (sessionTotal < 0 || sessionTotal > expectedSubtotal) {
+        console.error('[fulfillCheckoutSession] rejected: session amount_total out of range', {
+          sessionId: session.id,
+          productId,
+          planCode: plan.code,
+          expectedSubtotal,
+          sessionTotal,
+        })
+        return { status: 'ignored' }
+      }
+      if (
+        sessionSubtotal === null &&
+        lineSubtotal === null &&
+        resolvedSession.payment_status !== 'no_payment_required' &&
+        !resolvedSession.total_details?.amount_discount &&
+        sessionTotal !== expectedSubtotal
+      ) {
+        console.error('[fulfillCheckoutSession] rejected: session amount_total mismatch', {
+          sessionId: session.id,
+          productId,
+          planCode: plan.code,
+          expectedSubtotal,
+          sessionTotal,
+        })
+        return { status: 'ignored' }
+      }
+    }
+  }
+
+  const planCode = plan.code
+  const planName = plan.name
+  const mode = resolveCheckoutMode(resolvedSession)
+  const paymentIntentId = stripeObjectId(resolvedSession.payment_intent)
+  const customerId = stripeObjectId(resolvedSession.customer)
+  const subId = stripeObjectId(resolvedSession.subscription)
+  const entitlements = parseEntitlements(plan.entitlements)
+  const quantity = lineQty
   const amountSubtotal =
-    typeof session.amount_subtotal === 'number'
-      ? session.amount_subtotal
-      : typeof session.amount_total === 'number'
-        ? session.amount_total
+    typeof resolvedSession.amount_subtotal === 'number'
+      ? resolvedSession.amount_subtotal
+      : typeof resolvedSession.amount_total === 'number'
+        ? resolvedSession.amount_total
         : null
-  const amountTotal = typeof session.amount_total === 'number' ? session.amount_total : null
-  const currency = session.currency ?? plan?.currency ?? null
-  const externalItemId = session.metadata?.external_item_id?.trim() || null
-  const externalItemName = session.metadata?.external_item_name?.trim() || null
-  const customMetadata = extractCustomMetadata(session.metadata)
+  const amountTotal =
+    typeof resolvedSession.amount_total === 'number' ? resolvedSession.amount_total : null
+  const currency = resolvedSession.currency ?? plan.currency ?? null
+  const externalItemId = resolvedSession.metadata?.external_item_id?.trim() || null
+  const externalItemName = resolvedSession.metadata?.external_item_name?.trim() || null
+  const customMetadata = extractCustomMetadata(resolvedSession.metadata)
 
   let currentPeriodEnd: string | null = null
   let cancelAtPeriodEnd: 0 | 1 = 0
@@ -407,8 +575,8 @@ export async function fulfillCheckoutSession(
       stripeCustomerId: customerId,
       stripeSubId: subId,
       mode,
-      amountTotal: session.amount_total ?? null,
-      currency: session.currency ?? null,
+      amountTotal,
+      currency,
     })
 
     const saved = await getDonationBySession(env.DB, session.id)

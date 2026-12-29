@@ -33,6 +33,7 @@ import {
   getClientIp,
   renderActivationUrl,
   renderFulfillmentRedirectUrl,
+  signStatusToken,
 } from '../services/security.ts'
 import { fulfillCheckoutSession, mkStripe } from '../services/stripe.ts'
 import type { AppEnv } from '../types.ts'
@@ -69,32 +70,44 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
   router.get('/p/:productId/success', async (c) => {
     const productId = c.req.param('productId')
     const product = await getActiveProduct(c.env.DB, productId)
-    const productName = product?.name ?? 'Product'
-    const kind = product?.kind ?? 'license'
+    if (!product) {
+      return c.json({ error: 'Product not found.', code: 'PRODUCT_NOT_FOUND' }, 404)
+    }
+
+    const productName = product.name
+    const kind = product.kind
     const sessionId = c.req.query('session_id')?.trim()
     const baseUrl = c.env.BASE_URL.replace(/\/+$/, '')
-    const backUrl = product && product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
+    const backUrl = product.public_checkout === 1 ? `${baseUrl}/p/${encodeURIComponent(product.id)}` : undefined
 
-    if (sessionId && product) {
+    if (sessionId) {
+      const existingOrder = await getOrderBySession(c.env.DB, sessionId)
+      if (existingOrder && existingOrder.product_id !== product.id) {
+        return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+      }
+
       if (kind === 'donation') {
         const existing = await getDonationBySession(c.env.DB, sessionId)
         if (existing) {
+          if (existing.product_id !== product.id) {
+            return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+          }
           const plan = await getPlanByCode(c.env.DB, product.id, existing.plan_code)
           return c.html(donationSuccessPage(product.name, existing.email, plan?.name ?? existing.plan_code, backUrl))
         }
       } else if (kind === 'digital') {
-        const existing = await getOrderBySession(c.env.DB, sessionId)
-        if (existing) {
-          const plan = existing.plan_id
-            ? await getPlanById(c.env.DB, existing.plan_id)
-            : await getPlanByCode(c.env.DB, product.id, existing.plan_code)
+        if (existingOrder) {
+          const plan = existingOrder.plan_id
+            ? await getPlanById(c.env.DB, existingOrder.plan_id)
+            : await getPlanByCode(c.env.DB, product.id, existingOrder.plan_code)
           return c.html(
             digitalSuccessPage({
-              order: existing,
+              order: existingOrder,
               productName: product.name,
-              planName: plan?.name ?? existing.plan_code,
-              redirectUrl: renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, existing),
-              portalUrl: existing.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null,
+              planName: plan?.name ?? existingOrder.plan_code,
+              redirectUrl: renderFulfillmentRedirectUrl(product.fulfillment_redirect_url, existingOrder),
+              portalUrl:
+                existingOrder.mode === 'subscription' ? `${baseUrl}/p/${encodeURIComponent(product.id)}/portal` : null,
               backUrl,
             }),
           )
@@ -102,6 +115,9 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
       } else {
         const existing = await getLicenseBySession(c.env.DB, sessionId)
         if (existing) {
+          if (existing.product_id !== product.id) {
+            return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+          }
           const plan = await getPlanByCode(c.env.DB, product.id, existing.plan_code)
           return c.html(
             successPage({
@@ -118,61 +134,79 @@ export function createPublicPageRoutes(deps?: RouteDeps): Hono<AppEnv> {
       }
 
       // Synchronous fallback fulfillment if webhook has not arrived yet
+      let crossProductMismatch = false
       try {
         const stripe = createStripe(c.env.STRIPE_SECRET_KEY)
         const session = await stripe.checkout.sessions.retrieve(sessionId)
-        const result = await fulfillCheckoutSession(c.env, stripe, session, {
-          emailSender,
-          waitUntil: safeWaitUntil(c),
-          fetchImpl: deps?.fetchImpl,
-          allowLocalhost: deps?.allowLocalhostWebhook,
-          nowSec: Math.floor(nowFn().getTime() / 1000),
-        })
-        if (result.status === 'ready') {
-          if (result.kind === 'donation') {
-            return c.html(donationSuccessPage(result.product.name, result.donation.email, result.planName, backUrl))
-          }
-          if (result.kind === 'digital') {
+        const sessionProductId = session.metadata?.product_id?.trim()
+        if (sessionProductId && sessionProductId !== product.id) {
+          crossProductMismatch = true
+        } else if (!sessionProductId) {
+          crossProductMismatch = true
+        } else {
+          const result = await fulfillCheckoutSession(c.env, stripe, session, {
+            emailSender,
+            waitUntil: safeWaitUntil(c),
+            fetchImpl: deps?.fetchImpl,
+            allowLocalhost: deps?.allowLocalhostWebhook,
+            nowSec: Math.floor(nowFn().getTime() / 1000),
+          })
+          if (result.status === 'ready') {
+            if (result.kind === 'donation') {
+              return c.html(donationSuccessPage(result.product.name, result.donation.email, result.planName, backUrl))
+            }
+            if (result.kind === 'digital') {
+              return c.html(
+                digitalSuccessPage({
+                  order: result.order,
+                  productName: result.product.name,
+                  planName: result.planName,
+                  redirectUrl: renderFulfillmentRedirectUrl(result.product.fulfillment_redirect_url, result.order),
+                  portalUrl:
+                    result.order.mode === 'subscription'
+                      ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
+                      : null,
+                  backUrl,
+                }),
+              )
+            }
             return c.html(
-              digitalSuccessPage({
-                order: result.order,
+              successPage({
+                key: result.license.key,
+                email: result.license.email,
                 productName: result.product.name,
                 planName: result.planName,
-                redirectUrl: renderFulfillmentRedirectUrl(result.product.fulfillment_redirect_url, result.order),
+                activationUrl: renderActivationUrl(result.product.activation_redirect_template, result.license.key),
                 portalUrl:
-                  result.order.mode === 'subscription'
+                  result.license.mode === 'subscription'
                     ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
                     : null,
                 backUrl,
               }),
             )
           }
-          return c.html(
-            successPage({
-              key: result.license.key,
-              email: result.license.email,
-              productName: result.product.name,
-              planName: result.planName,
-              activationUrl: renderActivationUrl(result.product.activation_redirect_template, result.license.key),
-              portalUrl:
-                result.license.mode === 'subscription'
-                  ? `${baseUrl}/p/${encodeURIComponent(result.product.id)}/portal`
-                  : null,
-              backUrl,
-            }),
-          )
         }
       } catch (err) {
         console.error('[p/success fallback]', err)
       }
+      if (crossProductMismatch) {
+        return c.json({ error: 'Order not found.', code: 'ORDER_NOT_FOUND' }, 404)
+      }
     }
+
+    const statusToken = sessionId
+      ? await signStatusToken(c.env, sessionId, product.id, Math.floor(nowFn().getTime() / 1000))
+      : undefined
 
     return c.html(
       pendingPage({
         productName,
         kind,
         sessionId,
-        statusEndpoint: sessionId ? `/v1/checkout-sessions/${encodeURIComponent(sessionId)}/status` : undefined,
+        statusEndpoint:
+          sessionId && statusToken
+            ? `/v1/checkout-sessions/${encodeURIComponent(sessionId)}/status?st=${encodeURIComponent(statusToken)}`
+            : undefined,
         backUrl,
       }),
     )

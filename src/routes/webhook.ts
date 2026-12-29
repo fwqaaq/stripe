@@ -3,6 +3,9 @@ import type { Context } from 'hono'
 import Stripe from 'stripe'
 import {
   extendLicenseSubscription,
+  getDonationByPaymentIntent,
+  getDonationBySubId,
+  getLicenseByPaymentIntent,
   getLicenseBySubId,
   getOrderById,
   getOrderByPaymentIntent,
@@ -16,7 +19,9 @@ import {
   syncLicenseSubscription,
   updateDonationStatusByPaymentIntent,
   updateDonationStatusBySubId,
+  updateLicenseStatusByKey,
   updateLicenseStatusByPaymentIntent,
+  updateOrderStatus,
   updateOrderStatusByPaymentIntent,
   updateOrderStatusBySubId,
 } from '../db.ts'
@@ -64,6 +69,97 @@ export function createWebhookRoutes(deps?: RouteDeps): Hono<AppEnv> {
   const emailSender = deps?.emailSender ?? defaultSendEmail
   const nowFn = deps?.now ?? (() => new Date())
   const router = new Hono<AppEnv>()
+
+  void updateLicenseStatusByPaymentIntent
+  void updateOrderStatusByPaymentIntent
+
+  async function resolveSubscriptionIdFromPayment(
+    stripe: Stripe,
+    params: { piId: string | null; charge?: Stripe.Charge | null; chargeId?: string | null },
+  ): Promise<string | null> {
+    let invoiceId: string | null = null
+    const chargeInvoice = (params.charge as { invoice?: unknown } | null | undefined)?.invoice
+    if (chargeInvoice && typeof chargeInvoice === 'object') {
+      const subId = extractInvoiceSubscriptionId(chargeInvoice as Stripe.Invoice)
+      if (subId) return subId
+    }
+    invoiceId = stripeObjectId(chargeInvoice)
+
+    if (!invoiceId && params.piId && stripe.paymentIntents?.retrieve) {
+      try {
+        const pi = await stripe.paymentIntents.retrieve(params.piId, {
+          expand: ['invoice', 'latest_charge'],
+        })
+        const piRec = pi as unknown as {
+          invoice?: unknown
+          latest_charge?: unknown
+        }
+        if (piRec.invoice && typeof piRec.invoice === 'object') {
+          const subId = extractInvoiceSubscriptionId(piRec.invoice as Stripe.Invoice)
+          if (subId) return subId
+        }
+        invoiceId = stripeObjectId(piRec.invoice)
+        if (!invoiceId && piRec.latest_charge && typeof piRec.latest_charge === 'object') {
+          const lc = piRec.latest_charge as { invoice?: unknown }
+          if (lc.invoice && typeof lc.invoice === 'object') {
+            const subId = extractInvoiceSubscriptionId(lc.invoice as Stripe.Invoice)
+            if (subId) return subId
+          }
+          invoiceId = stripeObjectId(lc.invoice)
+        }
+      } catch (err) {
+        console.error('[webhook] paymentIntents.retrieve failed during renewal lookup', err)
+      }
+    }
+
+    if (!invoiceId && params.chargeId && stripe.charges?.retrieve) {
+      try {
+        const ch = await stripe.charges.retrieve(params.chargeId, { expand: ['invoice'] })
+        const chInv = (ch as unknown as { invoice?: unknown }).invoice
+        if (chInv && typeof chInv === 'object') {
+          const subId = extractInvoiceSubscriptionId(chInv as Stripe.Invoice)
+          if (subId) return subId
+        }
+        invoiceId = stripeObjectId(chInv)
+      } catch (err) {
+        console.error('[webhook] charges.retrieve failed during renewal lookup', err)
+      }
+    }
+
+    if (invoiceId && stripe.invoices?.retrieve) {
+      try {
+        const invoice = await stripe.invoices.retrieve(invoiceId)
+        return extractInvoiceSubscriptionId(invoice)
+      } catch (err) {
+        console.error('[webhook] invoices.retrieve failed during renewal lookup', err)
+      }
+    }
+
+    return null
+  }
+
+  async function resolveRecordsForPayment(
+    c: Context<AppEnv>,
+    stripe: Stripe,
+    params: { piId: string | null; charge?: Stripe.Charge | null; chargeId?: string | null },
+  ) {
+    let order = params.piId ? await getOrderByPaymentIntent(c.env.DB, params.piId) : null
+    let license = params.piId ? await getLicenseByPaymentIntent(c.env.DB, params.piId) : null
+    let donation = params.piId ? await getDonationByPaymentIntent(c.env.DB, params.piId) : null
+    let isRenewal = false
+
+    if (!order && !license && !donation) {
+      const subId = await resolveSubscriptionIdFromPayment(stripe, params)
+      if (subId) {
+        order = await getOrderBySubId(c.env.DB, subId)
+        license = await getLicenseBySubId(c.env.DB, subId)
+        donation = await getDonationBySubId(c.env.DB, subId)
+        isRenewal = true
+      }
+    }
+
+    return { order, license, donation, isRenewal }
+  }
 
   async function deliverOrderLifecycleEvent(
     c: Context<AppEnv>,
@@ -307,19 +403,34 @@ export function createWebhookRoutes(deps?: RouteDeps): Hono<AppEnv> {
         const charge = event.data.object as Stripe.Charge
         const isFullRefund = charge.refunded === true || (charge.amount > 0 && charge.amount_refunded >= charge.amount)
         const piId = stripeObjectId(charge.payment_intent)
-        if (isFullRefund && piId) {
-          await updateLicenseStatusByPaymentIntent(c.env.DB, piId, 'refunded')
-          await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'refunded')
+        const { order, license, donation, isRenewal } = await resolveRecordsForPayment(c, stripe, {
+          piId,
+          charge,
+          chargeId: charge.id,
+        })
+
+        if (isFullRefund && license && license.status !== 'revoked') {
+          await updateLicenseStatusByKey(c.env.DB, license.key, 'refunded')
         }
-        if (piId) {
-          const order = await getOrderByPaymentIntent(c.env.DB, piId)
-          if (order) {
-            const refundedAmount =
-              typeof charge.amount_refunded === 'number'
-                ? charge.amount_refunded
-                : (order.amount_total ?? 0)
+        if (isFullRefund && donation) {
+          if (isRenewal && donation.stripe_sub_id) {
+            await updateDonationStatusBySubId(c.env.DB, donation.stripe_sub_id, 'refunded')
+          } else if (piId) {
+            await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'refunded')
+          }
+        }
+        if (order) {
+          const refundedAmount =
+            typeof charge.amount_refunded === 'number'
+              ? charge.amount_refunded
+              : (order.amount_total ?? 0)
+
+          // Terminal lock: disputed orders cannot be downgraded by late refund events
+          if (order.status === 'disputed') {
+            await updateOrderStatus(c.env.DB, order.id, { amountRefunded: refundedAmount })
+          } else {
             const nextStatus: OrderStatus = isFullRefund ? 'refunded' : 'partially_refunded'
-            await updateOrderStatusByPaymentIntent(c.env.DB, piId, {
+            await updateOrderStatus(c.env.DB, order.id, {
               status: nextStatus,
               amountRefunded: refundedAmount,
             })
@@ -329,12 +440,10 @@ export function createWebhookRoutes(deps?: RouteDeps): Hono<AppEnv> {
               amount_refunded: refundedAmount,
             }
             const eventType: FulfillmentEventType = isFullRefund ? 'order.refunded' : 'order.partially_refunded'
-            const delivery = await deliverOrderLifecycleEvent(
-              c,
-              updatedOrder,
-              eventType,
-              String(refundedAmount),
-            )
+            const qualifier = isRenewal
+              ? `${piId ?? charge.id ?? event.id}:${refundedAmount}`
+              : String(refundedAmount)
+            const delivery = await deliverOrderLifecycleEvent(c, updatedOrder, eventType, qualifier)
             if (isRetryableFulfillmentFailure(delivery)) {
               retryableDeliveryFailure = delivery
             }
@@ -346,21 +455,125 @@ export function createWebhookRoutes(deps?: RouteDeps): Hono<AppEnv> {
       case 'charge.dispute.created': {
         const dispute = event.data.object as Stripe.Dispute
         const piId = stripeObjectId(dispute.payment_intent)
-        if (piId) {
-          await updateLicenseStatusByPaymentIntent(c.env.DB, piId, 'revoked')
-          await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'refunded')
+        const chargeId = stripeObjectId(dispute.charge)
+        const { order, license, donation } = await resolveRecordsForPayment(c, stripe, { piId, chargeId })
 
-          const order = await getOrderByPaymentIntent(c.env.DB, piId)
-          if (order) {
-            await updateOrderStatusByPaymentIntent(c.env.DB, piId, { status: 'disputed' })
-            const updatedOrder = (await getOrderById(c.env.DB, order.id)) ?? {
-              ...order,
-              status: 'disputed' as const,
+        if (license) {
+          await updateLicenseStatusByKey(c.env.DB, license.key, 'revoked')
+        }
+        if (donation) {
+          if (donation.stripe_sub_id) {
+            await updateDonationStatusBySubId(c.env.DB, donation.stripe_sub_id, 'refunded')
+          } else if (piId) {
+            await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'refunded')
+          }
+        }
+        if (order) {
+          await updateOrderStatus(c.env.DB, order.id, { status: 'disputed' })
+          const updatedOrder = (await getOrderById(c.env.DB, order.id)) ?? {
+            ...order,
+            status: 'disputed' as const,
+          }
+          const delivery = await deliverOrderLifecycleEvent(c, updatedOrder, 'order.disputed', dispute.id)
+          if (isRetryableFulfillmentFailure(delivery)) {
+            retryableDeliveryFailure = delivery
+          }
+        }
+        break
+      }
+
+      case 'charge.dispute.closed': {
+        const dispute = event.data.object as Stripe.Dispute
+        const piId = stripeObjectId(dispute.payment_intent)
+        const chargeId = stripeObjectId(dispute.charge)
+        const { order, license, donation } = await resolveRecordsForPayment(c, stripe, { piId, chargeId })
+
+        if (dispute.status === 'won' || dispute.status === 'warning_closed') {
+          const subId = license?.stripe_sub_id ?? order?.stripe_sub_id ?? donation?.stripe_sub_id ?? null
+          let subLicenseStatus: LicenseStatus = 'active'
+          let subExpiresAt: string | null | undefined
+          let subCancelAtPeriodEnd: 0 | 1 | undefined
+          if (subId && stripe.subscriptions?.retrieve) {
+            try {
+              const sub = await stripe.subscriptions.retrieve(subId)
+              subLicenseStatus = mapStripeSubscriptionStatus(sub.status)
+              subExpiresAt = extractSubscriptionPeriodEnd(sub)
+              subCancelAtPeriodEnd = sub.cancel_at_period_end ? 1 : 0
+            } catch (err) {
+              console.error('[webhook] subscriptions.retrieve failed during dispute.closed', err)
             }
-            const delivery = await deliverOrderLifecycleEvent(c, updatedOrder, 'order.disputed', dispute.id)
-            if (isRetryableFulfillmentFailure(delivery)) {
-              retryableDeliveryFailure = delivery
+          }
+
+          if (license && license.status === 'revoked') {
+            const restoredLicenseStatus: LicenseStatus =
+              license.mode === 'subscription' && license.stripe_sub_id ? subLicenseStatus : 'active'
+            if (license.stripe_sub_id) {
+              await syncLicenseSubscription(c.env.DB, license.stripe_sub_id, {
+                status: restoredLicenseStatus,
+                ...(subExpiresAt !== undefined ? { expiresAt: subExpiresAt } : {}),
+                ...(subCancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd: subCancelAtPeriodEnd } : {}),
+              })
+            } else {
+              await updateLicenseStatusByKey(c.env.DB, license.key, restoredLicenseStatus)
             }
+          }
+
+          if (donation && donation.status === 'refunded' && (!order || order.amount_refunded === 0)) {
+            if (donation.stripe_sub_id) {
+              await updateDonationStatusBySubId(c.env.DB, donation.stripe_sub_id, 'active')
+            } else if (piId) {
+              await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'active')
+            }
+          }
+
+          if (order && order.status === 'disputed') {
+            let restoredOrderStatus: OrderStatus = 'paid'
+            if (order.amount_refunded > 0) {
+              restoredOrderStatus =
+                order.amount_total !== null && order.amount_refunded >= order.amount_total
+                  ? 'refunded'
+                  : 'partially_refunded'
+            } else if (order.mode === 'subscription' && order.stripe_sub_id) {
+              restoredOrderStatus = mapLicenseStatusToOrderStatus(subLicenseStatus)
+            }
+
+            await updateOrderStatus(c.env.DB, order.id, {
+              status: restoredOrderStatus,
+              allowDisputeUnlock: true,
+              ...(subExpiresAt !== undefined ? { currentPeriodEnd: subExpiresAt } : {}),
+              ...(subCancelAtPeriodEnd !== undefined ? { cancelAtPeriodEnd: subCancelAtPeriodEnd } : {}),
+            })
+
+            if (order.mode === 'subscription' && order.stripe_sub_id) {
+              const updatedOrder = (await getOrderById(c.env.DB, order.id)) ?? {
+                ...order,
+                status: restoredOrderStatus,
+              }
+              const delivery = await deliverOrderLifecycleEvent(
+                c,
+                updatedOrder,
+                'subscription.updated',
+                `dispute_won:${dispute.id}`,
+              )
+              if (isRetryableFulfillmentFailure(delivery)) {
+                retryableDeliveryFailure = delivery
+              }
+            }
+          }
+        } else {
+          // Lost or other terminal closure: keep revoked / disputed
+          if (license && license.status !== 'revoked') {
+            await updateLicenseStatusByKey(c.env.DB, license.key, 'revoked')
+          }
+          if (donation && donation.status !== 'refunded') {
+            if (donation.stripe_sub_id) {
+              await updateDonationStatusBySubId(c.env.DB, donation.stripe_sub_id, 'refunded')
+            } else if (piId) {
+              await updateDonationStatusByPaymentIntent(c.env.DB, piId, 'refunded')
+            }
+          }
+          if (order && order.status !== 'disputed') {
+            await updateOrderStatus(c.env.DB, order.id, { status: 'disputed' })
           }
         }
         break

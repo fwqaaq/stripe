@@ -285,6 +285,9 @@ test('stripe digital order backfills email when email_sent_at is null and skips 
     amount_subtotal: 1900,
     amount_total: 1900,
     currency: 'usd',
+    line_items: {
+      data: [{ price: { id: 'price_1', currency: 'usd' }, quantity: 1, amount_subtotal: 1900 }],
+    },
     client_reference_id: null,
     metadata: {
       product_id: 'shop',
@@ -293,6 +296,16 @@ test('stripe digital order backfills email when email_sent_at is null and skips 
     },
   } as unknown as import('stripe').default.Checkout.Session
 
+  const mockStripe = {
+    checkout: {
+      sessions: {
+        async retrieve() {
+          return session
+        },
+      },
+    },
+  } as unknown as import('stripe').default
+
   let sendAttempt = 0
   const waitUntilTasks: Promise<unknown>[] = []
   const waitUntil = (p: Promise<unknown>) => {
@@ -300,7 +313,7 @@ test('stripe digital order backfills email when email_sent_at is null and skips 
   }
 
   // 1. Initial fulfillment: email fails -> email_sent_at stays null
-  await fulfillCheckoutSession(env, {} as never, session, {
+  await fulfillCheckoutSession(env, mockStripe, session, {
     waitUntil,
     emailSender: async () => {
       sendAttempt += 1
@@ -315,7 +328,7 @@ test('stripe digital order backfills email when email_sent_at is null and skips 
   assert.equal(order.email_sent_at, null)
 
   // 2. Duplicate fulfillment: email_sent_at is null -> backfills email and records email_sent_at
-  await fulfillCheckoutSession(env, {} as never, session, {
+  await fulfillCheckoutSession(env, mockStripe, session, {
     waitUntil,
     emailSender: async () => {
       sendAttempt += 1
@@ -328,7 +341,7 @@ test('stripe digital order backfills email when email_sent_at is null and skips 
   assert.ok(order?.email_sent_at)
 
   // 3. Third fulfillment: email_sent_at is already populated -> does not send again
-  await fulfillCheckoutSession(env, {} as never, session, {
+  await fulfillCheckoutSession(env, mockStripe, session, {
     waitUntil,
     emailSender: async () => {
       sendAttempt += 1
